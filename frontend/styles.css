@@ -746,21 +746,21 @@ input[type="text"]:focus, select:focus {
   border-top: 1px solid var(--border);
   padding: 8px 10px calc(10px + env(safe-area-inset-bottom));
   display: grid;
-  grid-template-columns: 1.25fr 1fr;
+  grid-template-columns: 1fr 1.35fr;
   gap: 10px;
 }
 
 .pad-left {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  grid-template-rows: 52px 48px;
+  grid-template-columns: 1fr;
+  grid-template-rows: 48px 52px;
   gap: 6px;
 }
 
 .pad-right {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  grid-template-rows: 52px 48px;
+  grid-template-columns: repeat(6, 1fr);
+  grid-template-rows: 48px 52px;
   gap: 6px;
 }
 
@@ -795,7 +795,11 @@ input[type="text"]:focus, select:focus {
   color: var(--text-muted);
 }
 
-.ctrl-btn.wide {
+.ctrl-btn.span-2 {
+  grid-column: span 2;
+}
+
+.ctrl-btn.span-3 {
   grid-column: span 3;
 }
 
