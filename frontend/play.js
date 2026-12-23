@@ -32,7 +32,6 @@
   const modalActions = document.getElementById('modalActions');
 
   let ws = null;
-  let shouldReconnect = true;
   let playerId = null;
   let currentPhase = 'lobby';
   let latestChunks = [];
