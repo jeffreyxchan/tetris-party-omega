@@ -24,14 +24,9 @@
           <span id="serverStatusPill" class="badge-tag mono">Checking...</span>
         </div>
         <div id="serverHint" style="font-size: 0.82rem; color: var(--text-muted);">
-          Connecting to Rust WebSocket backend...
+          Connecting to game server...
         </div>
       </div>
-      <form id="serverForm" style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
-        <input id="serverInput" type="text" placeholder="https://your-backend.run.app" style="min-width: 230px; padding: 8px 12px; font-size: 0.88rem;" />
-        <button type="submit" class="btn btn-sm">Set Server</button>
-        <button type="button" id="resetServerBtn" class="btn btn-sm">Reset</button>
-      </form>
     </section>
 
     <section class="home-grid">
@@ -49,12 +44,6 @@
           <input id="nameInput" type="text" maxlength="14" placeholder="Your Nickname" required />
           <button type="submit" class="btn btn-success">Join Lobby</button>
         </form>
-      </div>
-
-      <div class="card home-card">
-        <h2>Quick Solo Test (You + 19 Bots)</h2>
-        <p>Spin up a room pre-filled with 19 computer players and open both your mobile board and the TV view to test right away.</p>
-        <button id="soloBtn" class="btn" style="width: 100%;">Launch Solo vs 19 Bots</button>
       </div>
     </section>
 
@@ -81,23 +70,12 @@
   <script src="./config.js"></script>
   <script>
     const hostBtn = document.getElementById('hostBtn');
-    const soloBtn = document.getElementById('soloBtn');
     const joinForm = document.getElementById('joinForm');
-    const serverForm = document.getElementById('serverForm');
-    const serverInput = document.getElementById('serverInput');
-    const resetServerBtn = document.getElementById('resetServerBtn');
     const serverStatusPill = document.getElementById('serverStatusPill');
     const serverHint = document.getElementById('serverHint');
 
     async function checkServerHealth() {
       const origin = window.T99Config.getBackendOrigin();
-      serverInput.value = origin;
-      if (window.T99Config.hasMixedContentRisk()) {
-        serverStatusPill.textContent = 'HTTPS Required';
-        serverStatusPill.style.color = 'var(--warning)';
-        serverHint.textContent = 'GitHub Pages requires an https:// backend URL so phones can open wss:// WebSockets.';
-        return;
-      }
       serverStatusPill.textContent = 'Checking...';
       serverStatusPill.style.color = 'var(--text-muted)';
       try {
@@ -111,19 +89,8 @@
       } catch {}
       serverStatusPill.textContent = 'Offline';
       serverStatusPill.style.color = 'var(--danger)';
-      serverHint.textContent = `Cannot reach ${origin}. Start the Rust server or enter your deployed backend URL.`;
+      serverHint.textContent = `Cannot reach ${origin}. Please wait a moment and try again.`;
     }
-
-    serverForm.addEventListener('submit', (e) => {
-      e.preventDefault();
-      window.T99Config.setBackendOrigin(serverInput.value);
-      checkServerHealth();
-    });
-
-    resetServerBtn.addEventListener('click', () => {
-      window.T99Config.setBackendOrigin('');
-      checkServerHealth();
-    });
 
     hostBtn.addEventListener('click', async () => {
       hostBtn.disabled = true;
@@ -133,19 +100,6 @@
         window.location.href = window.T99Config.buildTvUrl(data.code);
       } catch {
         hostBtn.disabled = false;
-        checkServerHealth();
-      }
-    });
-
-    soloBtn.addEventListener('click', async () => {
-      soloBtn.disabled = true;
-      try {
-        const res = await fetch(window.T99Config.apiUrl('/api/rooms'), { method: 'POST' });
-        const data = await res.json();
-        window.open(window.T99Config.buildTvUrl(data.code), '_blank');
-        window.location.href = window.T99Config.buildPlayUrl(data.code, { name: 'You', solo: '1' });
-      } catch {
-        soloBtn.disabled = false;
         checkServerHealth();
       }
     });

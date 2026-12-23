@@ -3,7 +3,6 @@
   const urlParams = new URLSearchParams(window.location.search);
   let roomCode = (parts.length >= 2 && parts[0] === 'play' ? parts[1] : urlParams.get('code') || '').toUpperCase();
   let playerName = urlParams.get('name') || '';
-  const isSoloQuick = urlParams.get('solo') === '1';
 
   const joinView = document.getElementById('joinView');
   const gameView = document.getElementById('gameView');
@@ -40,7 +39,6 @@
   let latestChunks = [];
   let calloutTimer = null;
   let wakeLock = null;
-  let soloBootstrapped = false;
 
   const game = new window.TetrisClientGame(1, {
     onPieceLocked: (payload) => {
@@ -131,12 +129,6 @@
         sizeBoardToStage();
         currentPhase = msg.phase;
         updateModalForPhase(msg.phase, null);
-
-        if (isSoloQuick && !soloBootstrapped) {
-          soloBootstrapped = true;
-          sendMsg({ type: 'fill_bots' });
-          sendMsg({ type: 'start_game' });
-        }
       } else if (msg.type === 'error') {
         joinError.textContent = msg.message;
         joinError.classList.remove('hidden');
@@ -243,7 +235,7 @@
       playModal.classList.remove('hidden');
       const count = data ? data.total_players : 1;
       modalTitle.textContent = `Room ${roomCode} Lobby`;
-      modalBody.textContent = `${count}/20 players ready. Start from the TV screen—or fill bots below for quick testing.`;
+      modalBody.textContent = `${count}/20 players ready. Waiting for the TV host to start—or use the controls below.`;
 
       const fillBtn = document.createElement('button');
       fillBtn.className = 'btn';
@@ -297,8 +289,8 @@
     connectPlayer(c, n);
   });
 
-  if (roomCode && (playerName || isSoloQuick)) {
-    connectPlayer(roomCode, playerName || 'You');
+  if (roomCode && playerName) {
+    connectPlayer(roomCode, playerName);
   }
 
   // Target mode buttons

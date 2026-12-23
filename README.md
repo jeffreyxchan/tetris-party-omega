@@ -21,15 +21,12 @@ cargo run
 Open `http://localhost:8080`:
 - **TV Screen:** Click **Create TV Room** to show the room code, QR code, bot controls, and live 20-board arena.
 - **Phone Players:** Scan the QR code or open `play.html?code=<CODE>`.
-- **Quick Solo Test:** Click **Launch Solo vs 19 Bots** to test player controls, TV spectator, and bots together.
 
 ## Hosting Frontend on GitHub Pages
 1. Push this repo to GitHub on `main`.
 2. In GitHub **Settings → Pages → Build and deployment**, set **Source** to **GitHub Actions**.
 3. The included [`.github/workflows/pages.yml`](.github/workflows/pages.yml) publishes `frontend/` automatically to `https://<user>.github.io/<repo>/`.
-4. Once your Rust backend is deployed on an `https://` URL:
-   - Either set `DEFAULT_REMOTE_BACKEND` in [`frontend/config.js`](frontend/config.js) and push, **or**
-   - Enter the backend URL in the **Game Server** bar on the home page—the TV's QR code automatically embeds `?server=...` so phones connect seamlessly.
+4. The frontend always connects to the configured backend URL in [`frontend/config.js`](frontend/config.js) (`https://tetris-party-omega-1029215148482.us-west1.run.app`).
 
 ## Hosting Backend (Cloud Run)
 ```bash
