@@ -34,11 +34,60 @@
   let ws = null;
   let playerId = null;
   let currentPhase = 'lobby';
-  let currentTargetMode = 'random';
-  let manualTargetId = null;
   let latestChunks = [];
   let calloutTimer = null;
+  let reconnectTimer = null;
+  let shouldReconnect = false;
+  let isUnloading = false;
   let wakeLock = null;
+
+  const SESSION_TTL_MS = 6 * 60 * 60 * 1000;
+
+  function sessionKey(code) {
+    return `t99_session_${code.toUpperCase()}`;
+  }
+
+  function legacyTokenKey(code) {
+    return `t99_token_${code.toUpperCase()}`;
+  }
+
+  function loadSavedSession(code) {
+    if (!code) return null;
+    const key = sessionKey(code);
+    for (const store of [localStorage, sessionStorage]) {
+      try {
+        const raw = store.getItem(key);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && parsed.token && (!parsed.savedAt || Date.now() - parsed.savedAt < SESSION_TTL_MS)) {
+            return parsed;
+          }
+        }
+      } catch {}
+    }
+    try {
+      const legacy = sessionStorage.getItem(legacyTokenKey(code));
+      if (legacy) return { token: legacy, name: '' };
+    } catch {}
+    return null;
+  }
+
+  function saveSession(code, token, name) {
+    if (!code || !token) return;
+    const payload = JSON.stringify({ token, name: name || '', savedAt: Date.now() });
+    const key = sessionKey(code);
+    try { localStorage.setItem(key, payload); } catch {}
+    try { sessionStorage.setItem(key, payload); } catch {}
+  }
+
+  function clearSession(code) {
+    if (!code) return;
+    const key = sessionKey(code);
+    const oldKey = legacyTokenKey(code);
+    try { localStorage.removeItem(key); } catch {}
+    try { sessionStorage.removeItem(key); } catch {}
+    try { sessionStorage.removeItem(oldKey); } catch {}
+  }
 
   const game = new window.TetrisClientGame(1, {
     onPieceLocked: (payload) => {
@@ -51,6 +100,12 @@
     },
   });
 
+  if (roomCode && !playerName) {
+    const saved = loadSavedSession(roomCode);
+    if (saved && saved.name) {
+      playerName = saved.name;
+    }
+  }
   if (roomCode) joinCodeInput.value = roomCode;
   if (playerName) joinNameInput.value = playerName;
 
@@ -102,14 +157,39 @@
 
   window.addEventListener('resize', sizeBoardToStage);
 
+  function showJoinScreen(errorMessage) {
+    playModal.classList.add('hidden');
+    gameView.classList.add('hidden');
+    joinView.classList.remove('hidden');
+    if (errorMessage) {
+      joinError.textContent = errorMessage;
+      joinError.classList.remove('hidden');
+    } else {
+      joinError.classList.add('hidden');
+    }
+  }
+
   function connectPlayer(code, name) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+
+    if (ws) {
+      const oldWs = ws;
+      ws = null;
+      oldWs.onclose = null;
+      oldWs.onmessage = null;
+      try { oldWs.close(); } catch {}
+    }
+
     roomCode = code.toUpperCase();
     playerName = name;
     hudRoom.textContent = roomCode;
+    joinCodeInput.value = roomCode;
+    joinNameInput.value = playerName;
     requestWakeLock();
 
-    const tokenKey = `t99_token_${roomCode}`;
-    const savedToken = sessionStorage.getItem(tokenKey) || '';
+    const saved = loadSavedSession(roomCode);
+    const savedToken = saved ? saved.token : '';
     const qs = new URLSearchParams({
       role: 'player',
       code: roomCode,
@@ -117,21 +197,35 @@
     });
     if (savedToken) qs.set('token', savedToken);
 
-    ws = new WebSocket(window.T99Config.wsUrl(`/ws?${qs.toString()}`));
+    const socket = new WebSocket(window.T99Config.wsUrl(`/ws?${qs.toString()}`));
+    ws = socket;
 
-    ws.onmessage = (evt) => {
+    socket.onmessage = (evt) => {
+      if (ws !== socket) return;
       const msg = JSON.parse(evt.data);
       if (msg.type === 'room_joined') {
         playerId = msg.player_id;
-        if (msg.player_token) sessionStorage.setItem(tokenKey, msg.player_token);
+        shouldReconnect = true;
+        if (msg.player_token) saveSession(roomCode, msg.player_token, playerName);
+        window.history.replaceState({}, '', window.T99Config.buildPlayUrl(roomCode, { name: playerName }));
+        joinError.classList.add('hidden');
         joinView.classList.add('hidden');
         gameView.classList.remove('hidden');
         sizeBoardToStage();
         currentPhase = msg.phase;
         updateModalForPhase(msg.phase, null);
+      } else if (msg.type === 'kicked') {
+        shouldReconnect = false;
+        playerId = null;
+        clearSession(roomCode);
+        window.history.replaceState({}, '', window.T99Config.buildJoinUrl(roomCode));
+        showJoinScreen(msg.message || 'You were removed from the lobby. You can re-enter below.');
       } else if (msg.type === 'error') {
-        joinError.textContent = msg.message;
-        joinError.classList.remove('hidden');
+        shouldReconnect = false;
+        if (msg.message && msg.message.toLowerCase().includes('not found')) {
+          clearSession(roomCode);
+        }
+        showJoinScreen(msg.message);
       } else if (msg.type === 'countdown_tick') {
         currentPhase = 'countdown';
         updateModalForPhase('countdown', { seconds: msg.seconds });
@@ -163,12 +257,34 @@
       }
     };
 
-    ws.onclose = () => {
-      setTimeout(() => {
-        if (roomCode && playerName) connectPlayer(roomCode, playerName);
-      }, 1500);
+    socket.onclose = () => {
+      if (ws !== socket) return;
+      ws = null;
+      if (shouldReconnect && !isUnloading && roomCode && playerName) {
+        reconnectTimer = setTimeout(() => {
+          if (shouldReconnect && !isUnloading && roomCode && playerName) {
+            connectPlayer(roomCode, playerName);
+          }
+        }, 1200);
+      }
     };
   }
+
+  window.addEventListener('pagehide', () => {
+    isUnloading = true;
+    clearTimeout(reconnectTimer);
+    if (ws) {
+      try { ws.close(); } catch {}
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && shouldReconnect && !isUnloading && roomCode && playerName) {
+      if (!ws || ws.readyState === WebSocket.CLOSED) {
+        connectPlayer(roomCode, playerName);
+      }
+    }
+  });
 
   function handlePlayerState(st) {
     currentPhase = st.phase;
@@ -188,16 +304,6 @@
       hudAttacked.classList.add('hidden');
     }
 
-    currentTargetMode = st.target_mode;
-    manualTargetId = st.manual_target_id;
-    document.querySelectorAll('.tmode-btn').forEach((btn) => {
-      const m = btn.dataset.mode;
-      btn.classList.toggle('active', m === currentTargetMode);
-      if (m === 'attackers') {
-        btn.textContent = st.attacker_count > 0 ? `Attackers (${st.attacker_count})` : 'Attackers';
-      }
-    });
-
     renderOpponentChips(st.roster || [], st.resolved_targets || []);
 
     if (st.phase === 'lobby') {
@@ -207,25 +313,59 @@
     }
   }
 
+  const chipElements = new Map();
+
   function renderOpponentChips(roster, resolvedTargets) {
-    targetChips.innerHTML = '';
+    const activeIds = new Set();
     for (const opp of roster) {
-      const btn = document.createElement('button');
-      btn.className = 'opp-chip';
-      if (!opp.alive) btn.classList.add('dead');
-      if (opp.targeting_me) btn.classList.add('attacking-me');
-      if (resolvedTargets.includes(opp.id)) btn.classList.add('selected');
+      activeIds.add(opp.id);
+      let entry = chipElements.get(opp.id);
+      if (!entry) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'opp-chip';
+        const nameEl = document.createElement('div');
+        nameEl.className = 'opp-chip-name';
+        const barBg = document.createElement('div');
+        barBg.className = 'opp-bar-bg';
+        const barFill = document.createElement('div');
+        barFill.className = 'opp-bar-fill';
+        barBg.appendChild(barFill);
+        btn.appendChild(nameEl);
+        btn.appendChild(barBg);
+
+        btn.addEventListener('click', () => {
+          if (btn.classList.contains('dead')) return;
+          for (const item of chipElements.values()) {
+            item.btn.classList.remove('selected');
+          }
+          btn.classList.add('selected');
+          sendMsg({ type: 'set_target_mode', mode: 'manual', target_id: opp.id });
+        });
+
+        entry = { btn, nameEl, barFill };
+        chipElements.set(opp.id, entry);
+        targetChips.appendChild(btn);
+      }
+
+      const { btn, nameEl, barFill } = entry;
+      if (nameEl.textContent !== opp.name) {
+        nameEl.textContent = opp.name;
+      }
+      btn.classList.toggle('dead', !opp.alive);
+      btn.classList.toggle('attacking-me', Boolean(opp.targeting_me));
+      btn.classList.toggle('selected', resolvedTargets.includes(opp.id));
 
       const pct = Math.min(100, Math.round((opp.stack_height / 20) * 100));
-      const barClass = opp.stack_height >= 15 ? 'crit' : opp.stack_height >= 10 ? 'warn' : '';
-      btn.innerHTML = `
-        <div class="opp-chip-name">${escapeHtml(opp.name)}</div>
-        <div class="opp-bar-bg"><div class="opp-bar-fill ${barClass}" style="width:${pct}%"></div></div>
-      `;
-      btn.addEventListener('click', () => {
-        sendMsg({ type: 'set_target_mode', mode: 'manual', target_id: opp.id });
-      });
-      targetChips.appendChild(btn);
+      barFill.style.width = `${pct}%`;
+      barFill.className = `opp-bar-fill${opp.stack_height >= 15 ? ' crit' : opp.stack_height >= 10 ? ' warn' : ''}`;
+    }
+
+    for (const [id, entry] of chipElements.entries()) {
+      if (!activeIds.has(id)) {
+        entry.btn.remove();
+        chipElements.delete(id);
+      }
     }
   }
 
@@ -235,20 +375,7 @@
       playModal.classList.remove('hidden');
       const count = data ? data.total_players : 1;
       modalTitle.textContent = `Room ${roomCode} Lobby`;
-      modalBody.textContent = `${count}/20 players ready. Waiting for the TV host to start—or use the controls below.`;
-
-      const fillBtn = document.createElement('button');
-      fillBtn.className = 'btn';
-      fillBtn.textContent = 'Fill to 20 with Computer Bots';
-      fillBtn.onclick = () => sendMsg({ type: 'fill_bots' });
-      modalActions.appendChild(fillBtn);
-
-      const startBtn = document.createElement('button');
-      startBtn.className = 'btn btn-primary';
-      startBtn.textContent = 'Start Battle Now';
-      startBtn.disabled = count < 2;
-      startBtn.onclick = () => sendMsg({ type: 'start_game' });
-      modalActions.appendChild(startBtn);
+      modalBody.textContent = `${count}/20 players ready. Waiting for the TV host to start the battle...`;
     } else if (phase === 'countdown') {
       playModal.classList.remove('hidden');
       modalTitle.textContent = `Starting in ${data.seconds}...`;
@@ -259,24 +386,15 @@
       modalBody.textContent = `Watch the remaining ${data.alive_count} survivors battle it out on the TV screen!`;
     } else if (phase === 'results') {
       playModal.classList.remove('hidden');
-      const myRow = data.standings.find((s) => s.id === playerId);
+      const myRow = data && data.standings ? data.standings.find((s) => s.id === playerId) : null;
       const rank = myRow ? myRow.placement : '-';
       modalTitle.textContent = rank === 1 ? 'Victory Royale! #1' : `Finished #${rank}`;
       modalBody.textContent = myRow
-        ? `KOs: ${myRow.kos} • Lines: ${myRow.lines_cleared} • Sent: ${myRow.attacks_sent}`
-        : 'Match finished.';
-      const againBtn = document.createElement('button');
-      againBtn.className = 'btn btn-primary';
-      againBtn.textContent = 'Play Again';
-      againBtn.onclick = () => sendMsg({ type: 'start_game' });
-      modalActions.appendChild(againBtn);
+        ? `KOs: ${myRow.kos} • Lines: ${myRow.lines_cleared} • Sent: ${myRow.attacks_sent}. Waiting for the TV host to start the next match.`
+        : 'Match finished. Waiting for the TV host to start the next match.';
     } else {
       playModal.classList.add('hidden');
     }
-  }
-
-  function escapeHtml(s) {
-    return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
   joinForm.addEventListener('submit', (e) => {
@@ -292,13 +410,6 @@
   if (roomCode && playerName) {
     connectPlayer(roomCode, playerName);
   }
-
-  // Target mode buttons
-  document.querySelectorAll('.tmode-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      sendMsg({ type: 'set_target_mode', mode: btn.dataset.mode, target_id: null });
-    });
-  });
 
   // Ergonomic DAS/ARR touch button binding
   function bindRepeatable(el, fn) {
@@ -404,10 +515,6 @@
     else if (e.code === 'ArrowUp' || e.code === 'KeyX') { e.preventDefault(); if (!e.repeat) game.rotate(true); }
     else if (e.code === 'KeyZ') { e.preventDefault(); if (!e.repeat) game.rotate(false); }
     else if (e.code === 'KeyC' || e.code === 'ShiftLeft') { e.preventDefault(); if (!e.repeat) game.holdPiece(); }
-    else if (e.key === '1') sendMsg({ type: 'set_target_mode', mode: 'random', target_id: null });
-    else if (e.key === '2') sendMsg({ type: 'set_target_mode', mode: 'attackers', target_id: null });
-    else if (e.key === '3') sendMsg({ type: 'set_target_mode', mode: 'kos', target_id: null });
-    else if (e.key === '4') sendMsg({ type: 'set_target_mode', mode: 'badges', target_id: null });
   });
   window.addEventListener('keyup', (e) => {
     if (e.code === 'ArrowDown') game.softDropping = false;

@@ -40,6 +40,13 @@
     return url.toString();
   }
 
+  function buildHomeUrl() {
+    if (/^\/tv\/[^/]+$/.test(window.location.pathname) || /^\/play\/[^/]+$/.test(window.location.pathname)) {
+      return new URL('/', window.location.href).toString();
+    }
+    return new URL('./index.html', window.location.href).toString();
+  }
+
   global.T99Config = {
     getBackendOrigin,
     apiUrl,
@@ -47,5 +54,6 @@
     buildJoinUrl,
     buildTvUrl,
     buildPlayUrl,
+    buildHomeUrl,
   };
 })(window);

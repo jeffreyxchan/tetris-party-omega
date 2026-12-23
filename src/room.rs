@@ -123,6 +123,9 @@ pub enum ServerMsg {
     Error {
         message: String,
     },
+    Kicked {
+        message: String,
+    },
     TvState {
         room_code: String,
         phase: RoomPhase,
@@ -192,6 +195,9 @@ pub enum ClientMsg {
     },
     FillBots,
     RemoveBots,
+    KickPlayer {
+        player_id: String,
+    },
     SetBotDifficulty {
         difficulty: BotDifficulty,
     },
@@ -230,16 +236,17 @@ pub enum RoomCommand {
         conn_id: String,
     },
     JoinPlayer {
+        conn_id: String,
         name: String,
         token: Option<String>,
         tx: mpsc::UnboundedSender<ServerMsg>,
     },
     DetachPlayer {
         player_id: String,
+        conn_id: String,
     },
     ClientAction {
         player_id: Option<String>,
-        #[allow(dead_code)]
         is_tv: bool,
         msg: ClientMsg,
     },
@@ -247,6 +254,7 @@ pub enum RoomCommand {
 
 struct PlayerSlot {
     id: String,
+    conn_id: String,
     token: String,
     name: String,
     is_bot: bool,
@@ -278,9 +286,16 @@ struct PlayerSlot {
 }
 
 impl PlayerSlot {
-    fn new_human(id: String, token: String, name: String, tx: mpsc::UnboundedSender<ServerMsg>) -> Self {
+    fn new_human(
+        id: String,
+        conn_id: String,
+        token: String,
+        name: String,
+        tx: mpsc::UnboundedSender<ServerMsg>,
+    ) -> Self {
         Self {
             id,
+            conn_id,
             token,
             name,
             is_bot: false,
@@ -314,6 +329,7 @@ impl PlayerSlot {
         let next_pieces = board.bag.peek_n(6).into_iter().map(|p| p.color_id()).collect();
         Self {
             id,
+            conn_id: String::new(),
             token: String::new(),
             name,
             is_bot: true,
@@ -437,7 +453,6 @@ struct RoomState {
     last_countdown_sec: u8,
 
     match_started_at: Option<Instant>,
-    accel_started_at: Option<Instant>,
     gravity_level: u8,
 
     hole_rng: StdRng,
@@ -460,7 +475,6 @@ impl RoomState {
             countdown_remaining_ms: 0,
             last_countdown_sec: 0,
             match_started_at: None,
-            accel_started_at: None,
             gravity_level: 1,
             hole_rng: StdRng::from_entropy(),
             current_hole_col: 4,
@@ -791,7 +805,6 @@ impl RoomState {
         self.recent_kos.clear();
         self.gravity_level = 1;
         self.match_started_at = None;
-        self.accel_started_at = None;
 
         for (idx, p) in self.players.iter_mut().enumerate() {
             p.reset_for_match(self.match_seed, self.bot_difficulty, idx);
@@ -814,7 +827,6 @@ impl RoomState {
     fn begin_playing(&mut self) {
         self.phase = RoomPhase::Playing;
         self.match_started_at = Some(Instant::now());
-        self.accel_started_at = None;
         self.gravity_level = 1;
         self.recompute_targets();
 
@@ -980,25 +992,7 @@ impl RoomState {
                 self.players[winner_idx].placement = Some(1);
             }
             self.phase = RoomPhase::Results;
-            let mut standings: Vec<PlayerLobbyInfo> = self
-                .players
-                .iter()
-                .map(|p| PlayerLobbyInfo {
-                    id: p.id.clone(),
-                    name: p.name.clone(),
-                    is_bot: p.is_bot,
-                    connected: p.connected,
-                    alive: p.alive,
-                    kos: p.kos,
-                    badges: badge_tier(p.badge_bits),
-                    badge_bits: p.badge_bits,
-                    badge_boost_pct: badge_boost_percent(p.badge_bits),
-                    placement: p.placement,
-                    lines_cleared: p.lines_cleared,
-                    attacks_sent: p.attacks_sent,
-                })
-                .collect();
-            standings.sort_by_key(|s| s.placement.unwrap_or(99));
+            let standings = self.build_standings();
 
             for p in &self.players {
                 if !p.is_bot {
@@ -1010,6 +1004,29 @@ impl RoomState {
             self.broadcast_tv();
             self.broadcast_players();
         }
+    }
+
+    fn build_standings(&self) -> Vec<PlayerLobbyInfo> {
+        let mut standings: Vec<PlayerLobbyInfo> = self
+            .players
+            .iter()
+            .map(|p| PlayerLobbyInfo {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                is_bot: p.is_bot,
+                connected: p.connected,
+                alive: p.alive,
+                kos: p.kos,
+                badges: badge_tier(p.badge_bits),
+                badge_bits: p.badge_bits,
+                badge_boost_pct: badge_boost_percent(p.badge_bits),
+                placement: p.placement,
+                lines_cleared: p.lines_cleared,
+                attacks_sent: p.attacks_sent,
+            })
+            .collect();
+        standings.sort_by_key(|s| s.placement.unwrap_or(99));
+        standings
     }
 
     fn tick(&mut self, dt_ms: u32) {
@@ -1032,18 +1049,8 @@ impl RoomState {
             }
             RoomPhase::Playing => {
                 let alive = self.alive_count();
-                // Trigger accelerated gravity at Top 10 or after 45s match time
-                if self.accel_started_at.is_none() {
-                    let hit_top10 = alive <= 10 && self.players.len() > 1;
-                    let hit_time = self
-                        .match_started_at
-                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(45));
-                    if hit_top10 || hit_time {
-                        self.accel_started_at = Some(Instant::now());
-                    }
-                }
-                if let Some(accel_at) = self.accel_started_at {
-                    self.gravity_level = gravity_level(accel_at.elapsed().as_secs());
+                if let Some(started_at) = self.match_started_at {
+                    self.gravity_level = gravity_level(started_at.elapsed().as_secs());
                 }
 
                 // Tick garbage queues
@@ -1157,6 +1164,319 @@ impl RoomState {
             }
         }
     }
+
+    fn handle_command(&mut self, cmd: RoomCommand) {
+        match cmd {
+            RoomCommand::AttachTv { conn_id, tx } => {
+                let _ = tx.send(ServerMsg::RoomJoined {
+                    room_code: self.code.clone(),
+                    role: "tv".to_string(),
+                    player_id: None,
+                    player_token: None,
+                    tv_token: None,
+                    phase: self.phase,
+                    bot_difficulty: self.bot_difficulty,
+                });
+                self.tv_conns.insert(conn_id, tx);
+                self.broadcast_tv();
+            }
+            RoomCommand::DetachTv { conn_id } => {
+                self.tv_conns.remove(&conn_id);
+            }
+            RoomCommand::JoinPlayer {
+                conn_id,
+                name,
+                token,
+                tx,
+            } => {
+                let clean_name = name.trim();
+                let display_name = if clean_name.is_empty() {
+                    format!("Player {}", self.players.len() + 1)
+                } else {
+                    clean_name.chars().take(14).collect()
+                };
+
+                // Reconnect existing player if matching token
+                if let Some(ref tok) = token {
+                    if !tok.is_empty() {
+                        let total_players = self.players.len();
+                        let standings = if self.phase == RoomPhase::Results {
+                            Some(self.build_standings())
+                        } else {
+                            None
+                        };
+                        if let Some(existing) =
+                            self.players.iter_mut().find(|p| !p.is_bot && p.token == *tok)
+                        {
+                            existing.conn_id = conn_id;
+                            existing.connected = true;
+                            existing.tx = Some(tx);
+                            if self.phase == RoomPhase::Lobby && !clean_name.is_empty() {
+                                existing.name = display_name;
+                            }
+                            existing.send(ServerMsg::RoomJoined {
+                                room_code: self.code.clone(),
+                                role: "player".to_string(),
+                                player_id: Some(existing.id.clone()),
+                                player_token: Some(existing.token.clone()),
+                                tv_token: None,
+                                phase: self.phase,
+                                bot_difficulty: self.bot_difficulty,
+                            });
+                            match self.phase {
+                                RoomPhase::Countdown => {
+                                    existing.send(ServerMsg::CountdownTick {
+                                        seconds: self.last_countdown_sec.max(1),
+                                    });
+                                }
+                                RoomPhase::Playing => {
+                                    existing.send(ServerMsg::GameStarted {
+                                        room_code: self.code.clone(),
+                                        seed: self.match_seed,
+                                        gravity_level: self.gravity_level,
+                                        gravity_frames: gravity_frames_per_row(self.gravity_level),
+                                        total_players,
+                                    });
+                                }
+                                RoomPhase::Results => {
+                                    if let Some(standings) = standings {
+                                        existing.send(ServerMsg::MatchResults { standings });
+                                    }
+                                }
+                                RoomPhase::Lobby => {}
+                            }
+                            self.broadcast_tv();
+                            self.broadcast_players();
+                            return;
+                        }
+                    }
+                }
+
+                if self.phase != RoomPhase::Lobby {
+                    let _ = tx.send(ServerMsg::Error {
+                        message: "Match already in progress—wait for the next round!".to_string(),
+                    });
+                    return;
+                }
+
+                if self.players.len() >= MAX_PLAYERS {
+                    // Evict one bot if a human wants to join a full lobby
+                    if let Some(bot_pos) = self.players.iter().rposition(|p| p.is_bot) {
+                        self.players.remove(bot_pos);
+                    } else {
+                        let _ = tx.send(ServerMsg::Error {
+                            message: "Room is full (20/20 human players).".to_string(),
+                        });
+                        return;
+                    }
+                }
+
+                let pid = format!("p{}", self.next_id_seq);
+                self.next_id_seq += 1;
+                let ptoken = Uuid::new_v4().to_string();
+                let player =
+                    PlayerSlot::new_human(pid.clone(), conn_id, ptoken.clone(), display_name, tx);
+                player.send(ServerMsg::RoomJoined {
+                    room_code: self.code.clone(),
+                    role: "player".to_string(),
+                    player_id: Some(pid),
+                    player_token: Some(ptoken),
+                    tv_token: None,
+                    phase: self.phase,
+                    bot_difficulty: self.bot_difficulty,
+                });
+                self.players.push(player);
+                self.broadcast_tv();
+                self.broadcast_players();
+            }
+            RoomCommand::DetachPlayer { player_id, conn_id } => {
+                // Ignore stale disconnect events from a socket superseded by a reconnect
+                let is_current_conn = self
+                    .players
+                    .iter()
+                    .find(|p| p.id == player_id)
+                    .is_some_and(|p| p.conn_id == conn_id);
+                if !is_current_conn {
+                    return;
+                }
+                if let Some(p) = self.players.iter_mut().find(|p| p.id == player_id) {
+                    p.connected = false;
+                    p.tx = None;
+                }
+                if self.phase == RoomPhase::Lobby {
+                    self.players.retain(|p| p.id != player_id);
+                }
+                self.broadcast_tv();
+                self.broadcast_players();
+            }
+            RoomCommand::ClientAction {
+                player_id,
+                is_tv,
+                msg,
+            } => match msg {
+                ClientMsg::AddBots { count } => {
+                    if !is_tv {
+                        return;
+                    }
+                    self.add_bots(count);
+                    self.broadcast_tv();
+                    self.broadcast_players();
+                }
+                ClientMsg::FillBots => {
+                    if !is_tv {
+                        return;
+                    }
+                    let needed = MAX_PLAYERS.saturating_sub(self.players.len());
+                    self.add_bots(needed);
+                    self.broadcast_tv();
+                    self.broadcast_players();
+                }
+                ClientMsg::RemoveBots => {
+                    if !is_tv {
+                        return;
+                    }
+                    self.remove_bots();
+                    self.broadcast_tv();
+                    self.broadcast_players();
+                }
+                ClientMsg::KickPlayer {
+                    player_id: target_id,
+                } => {
+                    if !is_tv || self.phase != RoomPhase::Lobby {
+                        return;
+                    }
+                    if let Some(pos) = self.players.iter().position(|p| p.id == target_id) {
+                        let removed = self.players.remove(pos);
+                        if !removed.is_bot {
+                            removed.send(ServerMsg::Kicked {
+                                message: "You were removed from the lobby by the TV host."
+                                    .to_string(),
+                            });
+                        }
+                        self.broadcast_tv();
+                        self.broadcast_players();
+                    }
+                }
+                ClientMsg::SetBotDifficulty { difficulty } => {
+                    if !is_tv {
+                        return;
+                    }
+                    self.bot_difficulty = difficulty;
+                    for p in &mut self.players {
+                        if let Some((_, ref mut brain)) = p.bot_state {
+                            brain.difficulty = difficulty;
+                        }
+                    }
+                    self.broadcast_tv();
+                }
+                ClientMsg::StartGame => {
+                    if !is_tv {
+                        return;
+                    }
+                    self.start_countdown();
+                }
+                ClientMsg::ReturnToLobby => {
+                    if !is_tv {
+                        return;
+                    }
+                    self.phase = RoomPhase::Lobby;
+                    // Prune any human players who disconnected during the match/results
+                    self.players.retain(|p| p.is_bot || p.connected);
+                    for p in &mut self.players {
+                        p.alive = true;
+                        p.placement = None;
+                        p.garbage_queue = GarbageQueue::default();
+                    }
+                    self.broadcast_tv();
+                    self.broadcast_players();
+                }
+                ClientMsg::SetTargetMode { mode, target_id } => {
+                    if let Some(pid) = player_id {
+                        if let Some(p) = self.players.iter_mut().find(|p| p.id == pid) {
+                            p.target_mode = mode;
+                            p.manual_target_id = target_id;
+                            // Force re-roll if Random was explicitly clicked
+                            if mode == TargetMode::Random {
+                                p.resolved_targets.clear();
+                            }
+                        }
+                        self.recompute_targets();
+                        self.broadcast_players();
+                    }
+                }
+                ClientMsg::PlayerSnapshot {
+                    board,
+                    stack_height,
+                    hold_piece,
+                    next_pieces,
+                    b2b,
+                    combo,
+                } => {
+                    if let Some(pid) = player_id {
+                        if let Some(p) = self.players.iter_mut().find(|p| p.id == pid) {
+                            if board.len() == 200 {
+                                p.snapshot = board;
+                            }
+                            p.stack_height = stack_height;
+                            p.hold_piece = hold_piece;
+                            p.next_pieces = next_pieces;
+                            p.b2b = b2b;
+                            p.combo = combo;
+                        }
+                    }
+                }
+                ClientMsg::PieceLocked {
+                    clear_kind,
+                    perfect_clear,
+                    was_b2b,
+                    combo,
+                    lines_cleared_total,
+                } => {
+                    if self.phase != RoomPhase::Playing {
+                        return;
+                    }
+                    if let Some(pid) = player_id {
+                        if let Some(idx) = self.players.iter().position(|p| p.id == pid && p.alive) {
+                            if clear_kind != ClearKind::None {
+                                self.handle_clear_and_attack(
+                                    idx,
+                                    clear_kind,
+                                    perfect_clear,
+                                    was_b2b,
+                                    combo,
+                                    lines_cleared_total,
+                                );
+                            } else if let Some(chunk) =
+                                self.players[idx].garbage_queue.pop_ready_attack()
+                            {
+                                self.players[idx].last_attacker = Some(chunk.attacker_id.clone());
+                                self.players[idx].send(ServerMsg::ApplyGarbage {
+                                    lines: chunk.lines,
+                                    hole_col: chunk.hole_col,
+                                    attacker_id: chunk.attacker_id,
+                                });
+                            }
+                            self.recompute_targets();
+                            self.broadcast_players();
+                        }
+                    }
+                }
+                ClientMsg::PlayerTopOut => {
+                    if self.phase == RoomPhase::Playing {
+                        if let Some(pid) = player_id {
+                            if let Some(idx) =
+                                self.players.iter().position(|p| p.id == pid && p.alive)
+                            {
+                                self.eliminate_player(idx);
+                                self.broadcast_tv();
+                                self.broadcast_players();
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
 }
 
 async fn run_room_actor(code: String, mut cmd_rx: mpsc::UnboundedReceiver<RoomCommand>) {
@@ -1167,231 +1487,7 @@ async fn run_room_actor(code: String, mut cmd_rx: mpsc::UnboundedReceiver<RoomCo
     loop {
         tokio::select! {
             Some(cmd) = cmd_rx.recv() => {
-                match cmd {
-                    RoomCommand::AttachTv { conn_id, tx } => {
-                        let _ = tx.send(ServerMsg::RoomJoined {
-                            room_code: state.code.clone(),
-                            role: "tv".to_string(),
-                            player_id: None,
-                            player_token: None,
-                            tv_token: None,
-                            phase: state.phase,
-                            bot_difficulty: state.bot_difficulty,
-                        });
-                        state.tv_conns.insert(conn_id, tx);
-                        state.broadcast_tv();
-                    }
-                    RoomCommand::DetachTv { conn_id } => {
-                        state.tv_conns.remove(&conn_id);
-                    }
-                    RoomCommand::JoinPlayer { name, token, tx } => {
-                        let clean_name = name.trim();
-                        let display_name = if clean_name.is_empty() {
-                            format!("Player {}", state.players.len() + 1)
-                        } else {
-                            clean_name.chars().take(14).collect()
-                        };
-
-                        // Reconnect existing player if matching token
-                        if let Some(ref tok) = token {
-                            let total_players = state.players.len();
-                            if let Some(existing) = state.players.iter_mut().find(|p| !p.is_bot && p.token == *tok) {
-                                existing.connected = true;
-                                existing.tx = Some(tx);
-                                existing.send(ServerMsg::RoomJoined {
-                                    room_code: state.code.clone(),
-                                    role: "player".to_string(),
-                                    player_id: Some(existing.id.clone()),
-                                    player_token: Some(existing.token.clone()),
-                                    tv_token: None,
-                                    phase: state.phase,
-                                    bot_difficulty: state.bot_difficulty,
-                                });
-                                if state.phase == RoomPhase::Playing {
-                                    existing.send(ServerMsg::GameStarted {
-                                        room_code: state.code.clone(),
-                                        seed: state.match_seed,
-                                        gravity_level: state.gravity_level,
-                                        gravity_frames: gravity_frames_per_row(state.gravity_level),
-                                        total_players,
-                                    });
-                                }
-                                state.broadcast_tv();
-                                state.broadcast_players();
-                                continue;
-                            }
-                        }
-
-                        if state.phase != RoomPhase::Lobby {
-                            let _ = tx.send(ServerMsg::Error {
-                                message: "Match already in progress—wait for the next round!".to_string(),
-                            });
-                            continue;
-                        }
-
-                        if state.players.len() >= MAX_PLAYERS {
-                            // Evict one bot if a human wants to join a full lobby
-                            if let Some(bot_pos) = state.players.iter().rposition(|p| p.is_bot) {
-                                state.players.remove(bot_pos);
-                            } else {
-                                let _ = tx.send(ServerMsg::Error {
-                                    message: "Room is full (20/20 human players).".to_string(),
-                                });
-                                continue;
-                            }
-                        }
-
-                        let pid = format!("p{}", state.next_id_seq);
-                        state.next_id_seq += 1;
-                        let ptoken = Uuid::new_v4().to_string();
-                        let player = PlayerSlot::new_human(pid.clone(), ptoken.clone(), display_name, tx);
-                        player.send(ServerMsg::RoomJoined {
-                            room_code: state.code.clone(),
-                            role: "player".to_string(),
-                            player_id: Some(pid),
-                            player_token: Some(ptoken),
-                            tv_token: None,
-                            phase: state.phase,
-                            bot_difficulty: state.bot_difficulty,
-                        });
-                        state.players.push(player);
-                        state.broadcast_tv();
-                        state.broadcast_players();
-                    }
-                    RoomCommand::DetachPlayer { player_id } => {
-                        if let Some(p) = state.players.iter_mut().find(|p| p.id == player_id) {
-                            p.connected = false;
-                            p.tx = None;
-                        }
-                        if state.phase == RoomPhase::Lobby {
-                            state.players.retain(|p| p.id != player_id);
-                        }
-                        state.broadcast_tv();
-                        state.broadcast_players();
-                    }
-                    RoomCommand::ClientAction { player_id, is_tv: _, msg } => {
-                        match msg {
-                            ClientMsg::AddBots { count } => {
-                                state.add_bots(count);
-                                state.broadcast_tv();
-                                state.broadcast_players();
-                            }
-                            ClientMsg::FillBots => {
-                                let needed = MAX_PLAYERS.saturating_sub(state.players.len());
-                                state.add_bots(needed);
-                                state.broadcast_tv();
-                                state.broadcast_players();
-                            }
-                            ClientMsg::RemoveBots => {
-                                state.remove_bots();
-                                state.broadcast_tv();
-                                state.broadcast_players();
-                            }
-                            ClientMsg::SetBotDifficulty { difficulty } => {
-                                state.bot_difficulty = difficulty;
-                                for p in &mut state.players {
-                                    if let Some((_, ref mut brain)) = p.bot_state {
-                                        brain.difficulty = difficulty;
-                                    }
-                                }
-                                state.broadcast_tv();
-                            }
-                            ClientMsg::StartGame => {
-                                state.start_countdown();
-                            }
-                            ClientMsg::ReturnToLobby => {
-                                state.phase = RoomPhase::Lobby;
-                                for p in &mut state.players {
-                                    p.alive = true;
-                                    p.placement = None;
-                                    p.garbage_queue = GarbageQueue::default();
-                                }
-                                state.broadcast_tv();
-                                state.broadcast_players();
-                            }
-                            ClientMsg::SetTargetMode { mode, target_id } => {
-                                if let Some(pid) = player_id {
-                                    if let Some(p) = state.players.iter_mut().find(|p| p.id == pid) {
-                                        p.target_mode = mode;
-                                        p.manual_target_id = target_id;
-                                        // Force re-roll if Random was explicitly clicked
-                                        if mode == TargetMode::Random {
-                                            p.resolved_targets.clear();
-                                        }
-                                    }
-                                    state.recompute_targets();
-                                    state.broadcast_players();
-                                }
-                            }
-                            ClientMsg::PlayerSnapshot {
-                                board,
-                                stack_height,
-                                hold_piece,
-                                next_pieces,
-                                b2b,
-                                combo,
-                            } => {
-                                if let Some(pid) = player_id {
-                                    if let Some(p) = state.players.iter_mut().find(|p| p.id == pid) {
-                                        if board.len() == 200 {
-                                            p.snapshot = board;
-                                        }
-                                        p.stack_height = stack_height;
-                                        p.hold_piece = hold_piece;
-                                        p.next_pieces = next_pieces;
-                                        p.b2b = b2b;
-                                        p.combo = combo;
-                                    }
-                                }
-                            }
-                            ClientMsg::PieceLocked {
-                                clear_kind,
-                                perfect_clear,
-                                was_b2b,
-                                combo,
-                                lines_cleared_total,
-                            } => {
-                                if state.phase != RoomPhase::Playing {
-                                    continue;
-                                }
-                                if let Some(pid) = player_id {
-                                    if let Some(idx) = state.players.iter().position(|p| p.id == pid && p.alive) {
-                                        if clear_kind != ClearKind::None {
-                                            state.handle_clear_and_attack(
-                                                idx,
-                                                clear_kind,
-                                                perfect_clear,
-                                                was_b2b,
-                                                combo,
-                                                lines_cleared_total,
-                                            );
-                                        } else if let Some(chunk) = state.players[idx].garbage_queue.pop_ready_attack() {
-                                            state.players[idx].last_attacker = Some(chunk.attacker_id.clone());
-                                            state.players[idx].send(ServerMsg::ApplyGarbage {
-                                                lines: chunk.lines,
-                                                hole_col: chunk.hole_col,
-                                                attacker_id: chunk.attacker_id,
-                                            });
-                                        }
-                                        state.recompute_targets();
-                                        state.broadcast_players();
-                                    }
-                                }
-                            }
-                            ClientMsg::PlayerTopOut => {
-                                if state.phase == RoomPhase::Playing {
-                                    if let Some(pid) = player_id {
-                                        if let Some(idx) = state.players.iter().position(|p| p.id == pid && p.alive) {
-                                            state.eliminate_player(idx);
-                                            state.broadcast_tv();
-                                            state.broadcast_players();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                state.handle_command(cmd);
             }
             _ = tick_interval.tick() => {
                 tick_counter = tick_counter.wrapping_add(1);
@@ -1408,5 +1504,153 @@ async fn run_room_actor(code: String, mut cmd_rx: mpsc::UnboundedReceiver<RoomCo
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_only_tv_can_start_game_and_manage_lobby() {
+        let mut room = RoomState::new("TEST".to_string());
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+
+        room.handle_command(RoomCommand::JoinPlayer {
+            conn_id: "c1".into(),
+            name: "Alice".into(),
+            token: None,
+            tx: tx1,
+        });
+        room.handle_command(RoomCommand::JoinPlayer {
+            conn_id: "c2".into(),
+            name: "Bob".into(),
+            token: None,
+            tx: tx2,
+        });
+
+        // Player attempts to start game or add bots -> ignored
+        room.handle_command(RoomCommand::ClientAction {
+            player_id: Some("p1".into()),
+            is_tv: false,
+            msg: ClientMsg::StartGame,
+        });
+        assert_eq!(room.phase, RoomPhase::Lobby);
+
+        room.handle_command(RoomCommand::ClientAction {
+            player_id: Some("p1".into()),
+            is_tv: false,
+            msg: ClientMsg::FillBots,
+        });
+        assert_eq!(room.players.len(), 2);
+
+        // TV starts game -> enters Countdown
+        room.handle_command(RoomCommand::ClientAction {
+            player_id: None,
+            is_tv: true,
+            msg: ClientMsg::StartGame,
+        });
+        assert_eq!(room.phase, RoomPhase::Countdown);
+    }
+
+    #[test]
+    fn test_reconnect_ignores_stale_detach_from_old_socket() {
+        let mut room = RoomState::new("TEST".to_string());
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        room.handle_command(RoomCommand::JoinPlayer {
+            conn_id: "conn-old".into(),
+            name: "Alice".into(),
+            token: None,
+            tx: tx1,
+        });
+
+        let token = match rx1.try_recv().unwrap() {
+            ServerMsg::RoomJoined { player_token, .. } => player_token.unwrap(),
+            other => panic!("expected RoomJoined, got {other:?}"),
+        };
+
+        // Phone refreshes: new socket connects with same token before old socket closes
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        room.handle_command(RoomCommand::JoinPlayer {
+            conn_id: "conn-new".into(),
+            name: "Alice".into(),
+            token: Some(token),
+            tx: tx2,
+        });
+        assert_eq!(room.players.len(), 1);
+        assert_eq!(room.players[0].conn_id, "conn-new");
+
+        // Old socket finally finishes closing -> DetachPlayer with conn-old MUST be ignored
+        room.handle_command(RoomCommand::DetachPlayer {
+            player_id: room.players[0].id.clone(),
+            conn_id: "conn-old".into(),
+        });
+        assert_eq!(room.players.len(), 1);
+        assert!(room.players[0].connected);
+        assert!(room.players[0].tx.is_some());
+    }
+
+    #[test]
+    fn test_tv_can_kick_player_and_return_to_lobby_prunes_disconnected() {
+        let mut room = RoomState::new("TEST".to_string());
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+
+        room.handle_command(RoomCommand::JoinPlayer {
+            conn_id: "c1".into(),
+            name: "Alice".into(),
+            token: None,
+            tx: tx1,
+        });
+        room.handle_command(RoomCommand::JoinPlayer {
+            conn_id: "c2".into(),
+            name: "Bob".into(),
+            token: None,
+            tx: tx2,
+        });
+        // Drain initial RoomJoined + PlayerState
+        while rx1.try_recv().is_ok() {}
+
+        let p1_id = room.players[0].id.clone();
+
+        // Non-TV kick is ignored
+        room.handle_command(RoomCommand::ClientAction {
+            player_id: Some(room.players[1].id.clone()),
+            is_tv: false,
+            msg: ClientMsg::KickPlayer {
+                player_id: p1_id.clone(),
+            },
+        });
+        assert_eq!(room.players.len(), 2);
+
+        // TV kick removes p1 and notifies them
+        room.handle_command(RoomCommand::ClientAction {
+            player_id: None,
+            is_tv: true,
+            msg: ClientMsg::KickPlayer {
+                player_id: p1_id,
+            },
+        });
+        assert_eq!(room.players.len(), 1);
+        assert!(matches!(rx1.try_recv().unwrap(), ServerMsg::Kicked { .. }));
+
+        // Disconnect p2 during Playing, then TV returns to lobby -> p2 is pruned
+        room.phase = RoomPhase::Playing;
+        let p2_id = room.players[0].id.clone();
+        room.handle_command(RoomCommand::DetachPlayer {
+            player_id: p2_id,
+            conn_id: "c2".into(),
+        });
+        assert_eq!(room.players.len(), 1);
+        assert!(!room.players[0].connected);
+
+        room.handle_command(RoomCommand::ClientAction {
+            player_id: None,
+            is_tv: true,
+            msg: ClientMsg::ReturnToLobby,
+        });
+        assert_eq!(room.phase, RoomPhase::Lobby);
+        assert!(room.players.is_empty());
     }
 }

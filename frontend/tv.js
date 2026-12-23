@@ -97,6 +97,16 @@
   document.getElementById('resultsLobbyBtn').addEventListener('click', () => sendMsg({ type: 'return_to_lobby' }));
   backLobbyBtn.addEventListener('click', () => sendMsg({ type: 'return_to_lobby' }));
 
+  const homeBrandLink = document.getElementById('homeBrandLink');
+  if (homeBrandLink && window.T99Config.buildHomeUrl) {
+    homeBrandLink.href = window.T99Config.buildHomeUrl();
+  }
+
+  let isUnloading = false;
+  window.addEventListener('beforeunload', () => {
+    isUnloading = true;
+  });
+
   function connectWs() {
     const qs = roomCode ? `role=tv&code=${encodeURIComponent(roomCode)}` : 'role=tv';
     ws = new WebSocket(window.T99Config.wsUrl(`/ws?${qs}`));
@@ -119,7 +129,9 @@
     };
 
     ws.onclose = () => {
-      setTimeout(connectWs, 1200);
+      if (!isUnloading) {
+        setTimeout(connectWs, 1200);
+      }
     };
   }
 
@@ -193,11 +205,33 @@
     lobbySlots.innerHTML = '';
     for (const p of state.players) {
       const el = document.createElement('div');
-      el.className = `lobby-slot ${p.is_bot ? 'bot' : ''}`;
-      el.innerHTML = `
-        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.name)}</span>
-        <span class="badge-tag ${p.is_bot ? '' : 'human'}">${p.is_bot ? 'BOT' : 'PHONE'}</span>
-      `;
+      el.className = `lobby-slot ${p.is_bot ? 'bot' : ''}${!p.connected ? ' disconnected' : ''}`;
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'lobby-slot-name';
+      nameSpan.textContent = p.name;
+
+      const meta = document.createElement('div');
+      meta.className = 'lobby-slot-meta';
+
+      const tag = document.createElement('span');
+      tag.className = `badge-tag ${p.is_bot ? '' : 'human'}`;
+      tag.textContent = p.is_bot ? 'BOT' : (p.connected ? 'PHONE' : 'OFFLINE');
+
+      const kickBtn = document.createElement('button');
+      kickBtn.type = 'button';
+      kickBtn.className = 'lobby-kick-btn';
+      kickBtn.title = `Remove ${p.name} from lobby`;
+      kickBtn.setAttribute('aria-label', `Remove ${p.name}`);
+      kickBtn.textContent = '×';
+      kickBtn.addEventListener('click', () => {
+        sendMsg({ type: 'kick_player', player_id: p.id });
+      });
+
+      meta.appendChild(tag);
+      meta.appendChild(kickBtn);
+      el.appendChild(nameSpan);
+      el.appendChild(meta);
       lobbySlots.appendChild(el);
     }
   }

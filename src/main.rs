@@ -203,15 +203,26 @@ async fn handle_socket(mut socket: WebSocket, query: WsQuery, state: AppState) {
         });
     } else {
         let _ = room_handle.cmd_tx.send(RoomCommand::JoinPlayer {
+            conn_id: conn_id.clone(),
             name: query.name.unwrap_or_default(),
             token: query.token,
             tx,
         });
     }
 
+    let mut last_seen = std::time::Instant::now();
+    let mut ping_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(10),
+    );
+
     loop {
         tokio::select! {
-            Some(out_msg) = rx.recv() => {
+            out_msg = rx.recv() => {
+                let Some(out_msg) = out_msg else {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                };
                 if let ServerMsg::RoomJoined { ref player_id, .. } = out_msg {
                     assigned_player_id = player_id.clone();
                 }
@@ -224,9 +235,20 @@ async fn handle_socket(mut socket: WebSocket, query: WsQuery, state: AppState) {
                     Err(e) => warn!("Failed to serialize message: {e}"),
                 }
             }
+            _ = ping_interval.tick() => {
+                if last_seen.elapsed() >= std::time::Duration::from_secs(25) {
+                    warn!("Closing stale WebSocket connection conn_id={conn_id}");
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        last_seen = std::time::Instant::now();
                         match serde_json::from_str::<ClientMsg>(&text) {
                             Ok(client_msg) => {
                                 let _ = room_handle.cmd_tx.send(RoomCommand::ClientAction {
@@ -241,7 +263,9 @@ async fn handle_socket(mut socket: WebSocket, query: WsQuery, state: AppState) {
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => {
+                        last_seen = std::time::Instant::now();
+                    }
                     Some(Err(_)) => break,
                 }
             }
@@ -251,8 +275,9 @@ async fn handle_socket(mut socket: WebSocket, query: WsQuery, state: AppState) {
     if is_tv {
         let _ = room_handle.cmd_tx.send(RoomCommand::DetachTv { conn_id });
     } else if let Some(pid) = assigned_player_id {
-        let _ = room_handle
-            .cmd_tx
-            .send(RoomCommand::DetachPlayer { player_id: pid });
+        let _ = room_handle.cmd_tx.send(RoomCommand::DetachPlayer {
+            player_id: pid,
+            conn_id,
+        });
     }
 }

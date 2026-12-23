@@ -198,27 +198,27 @@ pub fn garbage_phase_duration_ms(alive_count: usize) -> u32 {
     }
 }
 
-/// Gravity level (1..=11) from accelerated phase elapsed seconds:
-///   max(1, floor((seconds + 30) / 20)) capped at 11.
-pub fn gravity_level(accel_elapsed_secs: u64) -> u8 {
-    let lvl = (accel_elapsed_secs + 30) / 20;
+/// Gravity level (1..=11) from match elapsed seconds:
+/// Advances 1 level every 45 seconds for a gradual, party-friendly ramp.
+pub fn gravity_level(elapsed_secs: u64) -> u8 {
+    let lvl = 1 + (elapsed_secs / 45);
     lvl.clamp(1, 11) as u8
 }
 
-/// Frames per row at 60 FPS for levels 1..=11 (exact Tetris 99 lookup table).
+/// Frames per row at 60 FPS for levels 1..=11 (gradual ramp suited for mobile & party play).
 pub fn gravity_frames_per_row(level: u8) -> u32 {
     match level {
         1 => 60,
-        2 => 50,
-        3 => 40,
-        4 => 30,
-        5 => 20,
-        6 => 10,
-        7 => 8,
-        8 => 6,
-        9 => 4,
-        10 => 2,
-        _ => 1,
+        2 => 54,
+        3 => 46,
+        4 => 38,
+        5 => 30,
+        6 => 24,
+        7 => 18,
+        8 => 13,
+        9 => 9,
+        10 => 6,
+        _ => 3,
     }
 }
 
@@ -457,9 +457,12 @@ mod tests {
     fn test_gravity_lookup_table() {
         assert_eq!(gravity_level(0), 1);
         assert_eq!(gravity_frames_per_row(1), 60);
-        assert_eq!(gravity_level(10), 2);
-        assert_eq!(gravity_frames_per_row(2), 50);
-        assert_eq!(gravity_level(190), 11);
-        assert_eq!(gravity_frames_per_row(11), 1);
+        assert_eq!(gravity_level(44), 1);
+        assert_eq!(gravity_level(45), 2);
+        assert_eq!(gravity_frames_per_row(2), 54);
+        assert_eq!(gravity_level(180), 5);
+        assert_eq!(gravity_frames_per_row(5), 30);
+        assert_eq!(gravity_level(450), 11);
+        assert_eq!(gravity_frames_per_row(11), 3);
     }
 }
