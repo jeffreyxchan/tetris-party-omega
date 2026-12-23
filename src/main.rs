@@ -48,7 +48,7 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "tetris99_party=info,tower_http=info".into()),
+                .unwrap_or_else(|_| "tetris_party_omega=info,tower_http=info".into()),
         )
         .init();
 
@@ -81,13 +81,13 @@ async fn main() {
         .with_state(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    info!("Tetris 99 Party listening on http://{addr}");
+    info!("Tetris Party Omega listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
 }
 
 async fn health_handler() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "service": "tetris99-party" }))
+    Json(serde_json::json!({ "ok": true, "service": "tetris-party-omega" }))
 }
 
 async fn create_room_handler(State(state): State<AppState>) -> Json<CreateRoomResponse> {

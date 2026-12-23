@@ -14,11 +14,11 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --from=builder /app/target/release/tetris99-party /usr/local/bin/tetris99-party
+COPY --from=builder /app/target/release/tetris-party-omega /usr/local/bin/tetris-party-omega
 COPY frontend ./frontend
 
 ENV PORT=8080
 ENV STATIC_DIR=/app/frontend
 EXPOSE 8080
 
-CMD ["tetris99-party"]
+CMD ["tetris-party-omega"]

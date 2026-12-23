@@ -3,7 +3,7 @@
 // 2. Served directly from the Rust server (same-origin)
 (function (global) {
   // Optional: set your deployed Cloud Run / Fly.io / VPS backend URL here before pushing to GitHub Pages,
-  // e.g. "https://tetris99-party-xxxx.a.run.app"
+  // e.g. "https://tetris-party-omega-xxxx.a.run.app"
   const DEFAULT_REMOTE_BACKEND = '';
 
   const STORAGE_KEY = 't99_backend_url';

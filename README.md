@@ -1,4 +1,4 @@
-# Tetris 99 Party
+# Tetris Party Omega
 
 A Jackbox-style multiplayer Tetris battle game in a **single repository**:
 - **`src/`** — High-throughput **Rust (`axum` + `tokio`)** WebSocket room server with official *Tetris 99* battle rules and AI bots.
@@ -35,7 +35,7 @@ Open `http://localhost:8080`:
 ```bash
 gcloud auth login
 gcloud config set project YOUR_PROJECT_ID
-gcloud run deploy tetris99-party \
+gcloud run deploy tetris-party-omega \
   --source . \
   --region us-west1 \
   --allow-unauthenticated \
