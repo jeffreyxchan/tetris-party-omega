@@ -199,6 +199,7 @@
 
     const socket = new WebSocket(window.T99Config.wsUrl(`/ws?${qs.toString()}`));
     ws = socket;
+    let receivedTerminal = false;
 
     socket.onmessage = (evt) => {
       if (ws !== socket) return;
@@ -215,12 +216,14 @@
         currentPhase = msg.phase;
         updateModalForPhase(msg.phase, null);
       } else if (msg.type === 'kicked') {
+        receivedTerminal = true;
         shouldReconnect = false;
         playerId = null;
         clearSession(roomCode);
         window.history.replaceState({}, '', window.T99Config.buildJoinUrl(roomCode));
         showJoinScreen(msg.message || 'You were removed from the lobby. You can re-enter below.');
       } else if (msg.type === 'error') {
+        receivedTerminal = true;
         shouldReconnect = false;
         if (msg.message && msg.message.toLowerCase().includes('not found')) {
           clearSession(roomCode);
@@ -260,9 +263,9 @@
     socket.onclose = () => {
       if (ws !== socket) return;
       ws = null;
-      if (shouldReconnect && !isUnloading && roomCode && playerName) {
+      if (!receivedTerminal && !isUnloading && roomCode && playerName && (shouldReconnect || !playerId)) {
         reconnectTimer = setTimeout(() => {
-          if (shouldReconnect && !isUnloading && roomCode && playerName) {
+          if (!isUnloading && roomCode && playerName) {
             connectPlayer(roomCode, playerName);
           }
         }, 1200);
@@ -275,6 +278,13 @@
     clearTimeout(reconnectTimer);
     if (ws) {
       try { ws.close(); } catch {}
+    }
+  });
+
+  window.addEventListener('pageshow', () => {
+    isUnloading = false;
+    if (shouldReconnect && roomCode && playerName && (!ws || ws.readyState === WebSocket.CLOSED)) {
+      connectPlayer(roomCode, playerName);
     }
   });
 

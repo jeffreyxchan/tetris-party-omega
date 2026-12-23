@@ -259,6 +259,7 @@ struct PlayerSlot {
     name: String,
     is_bot: bool,
     connected: bool,
+    disconnected_at: Option<Instant>,
     tx: Option<mpsc::UnboundedSender<ServerMsg>>,
 
     alive: bool,
@@ -300,6 +301,7 @@ impl PlayerSlot {
             name,
             is_bot: false,
             connected: true,
+            disconnected_at: None,
             tx: Some(tx),
             alive: true,
             placement: None,
@@ -334,6 +336,7 @@ impl PlayerSlot {
             name,
             is_bot: true,
             connected: true,
+            disconnected_at: None,
             tx: None,
             alive: true,
             placement: None,
@@ -1031,7 +1034,20 @@ impl RoomState {
 
     fn tick(&mut self, dt_ms: u32) {
         match self.phase {
-            RoomPhase::Lobby | RoomPhase::Results => {}
+            RoomPhase::Lobby => {
+                let before = self.players.len();
+                self.players.retain(|p| {
+                    p.is_bot
+                        || p.connected
+                        || p.disconnected_at
+                            .is_none_or(|at| at.elapsed() < Duration::from_secs(8))
+                });
+                if self.players.len() != before {
+                    self.broadcast_tv();
+                    self.broadcast_players();
+                }
+            }
+            RoomPhase::Results => {}
             RoomPhase::Countdown => {
                 self.countdown_remaining_ms = self.countdown_remaining_ms.saturating_sub(dt_ms);
                 let sec = ((self.countdown_remaining_ms + 999) / 1000) as u8;
@@ -1210,6 +1226,7 @@ impl RoomState {
                         {
                             existing.conn_id = conn_id;
                             existing.connected = true;
+                            existing.disconnected_at = None;
                             existing.tx = Some(tx);
                             if self.phase == RoomPhase::Lobby && !clean_name.is_empty() {
                                 existing.name = display_name;
@@ -1259,6 +1276,34 @@ impl RoomState {
                     return;
                 }
 
+                // If a disconnected player in Lobby rejoins with the same name after losing storage/token,
+                // reclaim their slot cleanly instead of creating a duplicate.
+                if !clean_name.is_empty() {
+                    if let Some(existing) = self.players.iter_mut().find(|p| {
+                        !p.is_bot && !p.connected && p.name.eq_ignore_ascii_case(&display_name)
+                    }) {
+                        let new_token = Uuid::new_v4().to_string();
+                        existing.conn_id = conn_id;
+                        existing.connected = true;
+                        existing.disconnected_at = None;
+                        existing.token = new_token.clone();
+                        existing.name = display_name;
+                        existing.tx = Some(tx);
+                        existing.send(ServerMsg::RoomJoined {
+                            room_code: self.code.clone(),
+                            role: "player".to_string(),
+                            player_id: Some(existing.id.clone()),
+                            player_token: Some(new_token),
+                            tv_token: None,
+                            phase: self.phase,
+                            bot_difficulty: self.bot_difficulty,
+                        });
+                        self.broadcast_tv();
+                        self.broadcast_players();
+                        return;
+                    }
+                }
+
                 if self.players.len() >= MAX_PLAYERS {
                     // Evict one bot if a human wants to join a full lobby
                     if let Some(bot_pos) = self.players.iter().rposition(|p| p.is_bot) {
@@ -1301,10 +1346,8 @@ impl RoomState {
                 }
                 if let Some(p) = self.players.iter_mut().find(|p| p.id == player_id) {
                     p.connected = false;
+                    p.disconnected_at = Some(Instant::now());
                     p.tx = None;
-                }
-                if self.phase == RoomPhase::Lobby {
-                    self.players.retain(|p| p.id != player_id);
                 }
                 self.broadcast_tv();
                 self.broadcast_players();
@@ -1651,6 +1694,65 @@ mod tests {
             msg: ClientMsg::ReturnToLobby,
         });
         assert_eq!(room.phase, RoomPhase::Lobby);
+        assert!(room.players.is_empty());
+    }
+
+    #[test]
+    fn test_lobby_reload_grace_period_and_reclaim_and_tv_only_play_again() {
+        let mut room = RoomState::new("TEST".to_string());
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        room.handle_command(RoomCommand::JoinPlayer {
+            conn_id: "c1".into(),
+            name: "Jeff".into(),
+            token: None,
+            tx: tx1,
+        });
+        let p1_id = room.players[0].id.clone();
+
+        // Reload disconnects socket in Lobby -> stays in grace period
+        room.handle_command(RoomCommand::DetachPlayer {
+            player_id: p1_id.clone(),
+            conn_id: "c1".into(),
+        });
+        assert_eq!(room.players.len(), 1);
+        assert!(!room.players[0].connected);
+
+        // Rejoining without token by same name reclaims the disconnected slot cleanly
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        room.handle_command(RoomCommand::JoinPlayer {
+            conn_id: "c2".into(),
+            name: "jeff".into(),
+            token: None,
+            tx: tx2,
+        });
+        assert_eq!(room.players.len(), 1);
+        assert_eq!(room.players[0].id, p1_id);
+        assert!(room.players[0].connected);
+
+        // After Results, player cannot trigger Play Again; only TV can
+        room.phase = RoomPhase::Results;
+        room.handle_command(RoomCommand::ClientAction {
+            player_id: Some(p1_id.clone()),
+            is_tv: false,
+            msg: ClientMsg::StartGame,
+        });
+        assert_eq!(room.phase, RoomPhase::Results);
+
+        room.handle_command(RoomCommand::ClientAction {
+            player_id: None,
+            is_tv: true,
+            msg: ClientMsg::StartGame,
+        });
+        assert_eq!(room.phase, RoomPhase::Countdown);
+
+        // Return to lobby, disconnect, simulate >8s elapsed -> pruned on tick
+        room.phase = RoomPhase::Lobby;
+        room.handle_command(RoomCommand::DetachPlayer {
+            player_id: p1_id,
+            conn_id: "c2".into(),
+        });
+        room.players[0].disconnected_at = Some(Instant::now() - Duration::from_secs(9));
+        room.tick(50);
         assert!(room.players.is_empty());
     }
 }
