@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tetris 99 Party — TV Spectator Arena</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body class="tv-page">
+  <header class="tv-topbar">
+    <div class="tv-brand">
+      <h1>Tetris 99 Party</h1>
+      <div class="room-pill">
+        <span style="color: var(--text-muted); font-size: 0.78rem;">ROOM</span>
+        <span id="topRoomCode" class="code">----</span>
+      </div>
+    </div>
+
+    <div class="tv-stats">
+      <div class="stat-chip mono"><span id="aliveStat">0 / 0</span> ALIVE</div>
+      <div class="stat-chip mono">GRAVITY <span id="gravityStat">LV 1</span></div>
+    </div>
+
+    <div class="tv-actions">
+      <button id="copyLinkBtn" class="btn btn-sm">Copy Join Link</button>
+      <button id="soundToggleBtn" class="btn btn-sm">Audio: OFF</button>
+      <button id="backLobbyBtn" class="btn btn-sm hidden">Lobby</button>
+    </div>
+  </header>
+
+  <main class="tv-main">
+    <div class="tv-arena-wrap">
+      <canvas id="tvArenaCanvas"></canvas>
+
+      <!-- Lobby Overlay -->
+      <section id="lobbyOverlay" class="tv-overlay">
+        <div class="tv-lobby-panel">
+          <div class="tv-join-info">
+            <div class="qr-box">
+              <canvas id="qrCanvas" width="192" height="192"></canvas>
+            </div>
+            <div style="font-size: 0.85rem; color: var(--text-muted);">Scan on phone or open</div>
+            <div id="lobbyCodeBig" class="tv-big-code">----</div>
+            <div id="lobbyJoinUrl" class="tv-url-text mono"></div>
+          </div>
+
+          <div>
+            <div class="lobby-roster-header">
+              <div>
+                <h2 style="margin: 0 0 2px; font-size: 1.25rem;">Party Lobby (<span id="lobbyCount">0</span>/20)</h2>
+                <span style="font-size: 0.84rem; color: var(--text-muted);">Add computer bots or wait for friends to join on their phones.</span>
+              </div>
+              <select id="botDiffSelect" aria-label="Computer difficulty">
+                <option value="chill">Bots: Chill</option>
+                <option value="normal" selected>Bots: Normal</option>
+                <option value="spicy">Bots: Spicy</option>
+              </select>
+            </div>
+
+            <div id="lobbySlots" class="lobby-slots"></div>
+
+            <div class="lobby-controls">
+              <button id="addOneBotBtn" class="btn btn-sm">+1 Bot</button>
+              <button id="addFiveBotsBtn" class="btn btn-sm">+5 Bots</button>
+              <button id="fillBotsBtn" class="btn btn-sm">Fill to 20</button>
+              <button id="clearBotsBtn" class="btn btn-sm btn-danger">Clear Bots</button>
+              <button id="startMatchBtn" class="btn btn-primary" style="margin-left: auto;">Start Battle</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Countdown Overlay -->
+      <section id="countdownOverlay" class="tv-overlay hidden" style="background: rgba(11, 14, 19, 0.55);">
+        <div id="countdownNumber" class="countdown-banner">3</div>
+      </section>
+
+      <!-- Results Overlay -->
+      <section id="resultsOverlay" class="tv-overlay hidden">
+        <div class="results-panel">
+          <h2 id="winnerHeading" style="margin: 0 0 4px;">Match Complete</h2>
+          <p style="margin: 0; color: var(--text-muted); font-size: 0.9rem;">Final 20-player battle standings</p>
+
+          <div class="results-table-wrap">
+            <table class="results-table">
+              <thead>
+                <tr>
+                  <th>Rank</th>
+                  <th>Player</th>
+                  <th>KOs</th>
+                  <th>Badges</th>
+                  <th>Lines</th>
+                  <th>Sent</th>
+                </tr>
+              </thead>
+              <tbody id="resultsBody"></tbody>
+            </table>
+          </div>
+
+          <div style="display: flex; gap: 10px; justify-content: flex-end;">
+            <button id="resultsLobbyBtn" class="btn">Back to Lobby</button>
+            <button id="playAgainBtn" class="btn btn-primary">Play Again</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <aside class="tv-sidebar">
+      <div class="ko-feed">
+        <h3>Knockout Feed</h3>
+        <div id="koList" class="ko-list">
+          <div style="color: var(--text-muted); font-size: 0.84rem;">Eliminations will appear here during the match.</div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="./config.js"></script>
+  <script src="./qr.js"></script>
+  <script src="./tv.js"></script>
+</body>
+</html>

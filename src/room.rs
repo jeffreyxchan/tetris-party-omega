@@ -1,0 +1,1412 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
+use rand::seq::SliceRandom;
+use rand::{Rng, SeedableRng};
+use rand::rngs::StdRng;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::bot::{BotBrain, BotDifficulty};
+use crate::rules::{
+    badge_boost_percent, badge_tier, calculate_attack, gravity_frames_per_row, gravity_level,
+    ClearKind, GarbageChunk, GarbageQueue, TargetMode,
+};
+use crate::tetris::Board;
+
+pub const MAX_PLAYERS: usize = 20;
+
+const BOT_NAMES: &[&str] = &[
+    "MinoBot", "SpinMaster", "T-Rex", "PixelAce", "WellDig", "DropZone", "LineCleo", "StackFox",
+    "Skyline", "Hexa", "TurboL", "BrickWizard", "QuadQueen", "KOBait", "GhostZ", "BadgeHunt",
+    "ClearCat", "GridKnight", "NeonJ", "SoftDrop",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomPhase {
+    Lobby,
+    Countdown,
+    Playing,
+    Results,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttackBeam {
+    pub from_id: String,
+    pub to_id: String,
+    pub lines: u8,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KoEvent {
+    pub victim_id: String,
+    pub victim_name: String,
+    pub killer_id: Option<String>,
+    pub killer_name: Option<String>,
+    pub placement: usize,
+    pub badges_transferred: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerLobbyInfo {
+    pub id: String,
+    pub name: String,
+    pub is_bot: bool,
+    pub connected: bool,
+    pub alive: bool,
+    pub kos: u32,
+    pub badges: u8,
+    pub badge_bits: u32,
+    pub badge_boost_pct: u32,
+    pub placement: Option<usize>,
+    pub lines_cleared: u32,
+    pub attacks_sent: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TvPlayerView {
+    pub id: String,
+    pub name: String,
+    pub is_bot: bool,
+    pub connected: bool,
+    pub alive: bool,
+    pub placement: Option<usize>,
+    pub kos: u32,
+    pub badges: u8,
+    pub badge_bits: u32,
+    pub badge_boost_pct: u32,
+    pub stack_height: u8,
+    pub pending_garbage: u8,
+    pub pending_chunks: Vec<GarbageChunk>,
+    pub target_mode: TargetMode,
+    pub resolved_targets: Vec<String>,
+    pub attacker_count: usize,
+    pub hold_piece: Option<u8>,
+    pub next_pieces: Vec<u8>,
+    pub combo: u32,
+    pub b2b: bool,
+    pub lines_cleared: u32,
+    pub attacks_sent: u32,
+    pub board: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RosterTargetChip {
+    pub id: String,
+    pub name: String,
+    pub is_bot: bool,
+    pub alive: bool,
+    pub stack_height: u8,
+    pub badges: u8,
+    pub badge_bits: u32,
+    pub targeting_me: bool,
+    pub kos: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMsg {
+    RoomJoined {
+        room_code: String,
+        role: String,
+        player_id: Option<String>,
+        player_token: Option<String>,
+        tv_token: Option<String>,
+        phase: RoomPhase,
+        bot_difficulty: BotDifficulty,
+    },
+    Error {
+        message: String,
+    },
+    TvState {
+        room_code: String,
+        phase: RoomPhase,
+        countdown_secs: u8,
+        alive_count: usize,
+        total_players: usize,
+        gravity_level: u8,
+        gravity_frames: u32,
+        bot_difficulty: BotDifficulty,
+        players: Vec<TvPlayerView>,
+        recent_beams: Vec<AttackBeam>,
+        recent_kos: Vec<KoEvent>,
+    },
+    GameStarted {
+        room_code: String,
+        seed: u64,
+        gravity_level: u8,
+        gravity_frames: u32,
+        total_players: usize,
+    },
+    CountdownTick {
+        seconds: u8,
+    },
+    PlayerState {
+        phase: RoomPhase,
+        alive_count: usize,
+        total_players: usize,
+        gravity_level: u8,
+        gravity_frames: u32,
+        you_alive: bool,
+        placement: Option<usize>,
+        kos: u32,
+        badges: u8,
+        badge_bits: u32,
+        badge_boost_pct: u32,
+        target_mode: TargetMode,
+        manual_target_id: Option<String>,
+        resolved_targets: Vec<String>,
+        attacker_count: usize,
+        pending_chunks: Vec<GarbageChunk>,
+        roster: Vec<RosterTargetChip>,
+    },
+    ApplyGarbage {
+        lines: u8,
+        hole_col: u8,
+        attacker_id: String,
+    },
+    AttackFeedback {
+        clear_label: String,
+        total_attack: u8,
+        canceled: u8,
+        sent: u8,
+        combo: u32,
+        b2b: bool,
+    },
+    MatchResults {
+        standings: Vec<PlayerLobbyInfo>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMsg {
+    // Host / TV controls
+    AddBots {
+        count: usize,
+    },
+    FillBots,
+    RemoveBots,
+    SetBotDifficulty {
+        difficulty: BotDifficulty,
+    },
+    StartGame,
+    ReturnToLobby,
+    // Player controls
+    SetTargetMode {
+        mode: TargetMode,
+        target_id: Option<String>,
+    },
+    PlayerSnapshot {
+        board: Vec<u8>,
+        stack_height: u8,
+        hold_piece: Option<u8>,
+        next_pieces: Vec<u8>,
+        b2b: bool,
+        combo: u32,
+    },
+    PieceLocked {
+        clear_kind: ClearKind,
+        perfect_clear: bool,
+        was_b2b: bool,
+        combo: u32,
+        lines_cleared_total: u32,
+    },
+    PlayerTopOut,
+}
+
+#[derive(Debug)]
+pub enum RoomCommand {
+    AttachTv {
+        conn_id: String,
+        tx: mpsc::UnboundedSender<ServerMsg>,
+    },
+    DetachTv {
+        conn_id: String,
+    },
+    JoinPlayer {
+        name: String,
+        token: Option<String>,
+        tx: mpsc::UnboundedSender<ServerMsg>,
+    },
+    DetachPlayer {
+        player_id: String,
+    },
+    ClientAction {
+        player_id: Option<String>,
+        #[allow(dead_code)]
+        is_tv: bool,
+        msg: ClientMsg,
+    },
+}
+
+struct PlayerSlot {
+    id: String,
+    token: String,
+    name: String,
+    is_bot: bool,
+    connected: bool,
+    tx: Option<mpsc::UnboundedSender<ServerMsg>>,
+
+    alive: bool,
+    placement: Option<usize>,
+    kos: u32,
+    badge_bits: u32,
+    lines_cleared: u32,
+    attacks_sent: u32,
+
+    stack_height: u8,
+    snapshot: Vec<u8>,
+    hold_piece: Option<u8>,
+    next_pieces: Vec<u8>,
+    b2b: bool,
+    combo: u32,
+
+    target_mode: TargetMode,
+    manual_target_id: Option<String>,
+    resolved_targets: Vec<String>,
+    recent_attackers: HashMap<String, Instant>,
+    last_attacker: Option<String>,
+    garbage_queue: GarbageQueue,
+
+    bot_state: Option<(Board, BotBrain)>,
+}
+
+impl PlayerSlot {
+    fn new_human(id: String, token: String, name: String, tx: mpsc::UnboundedSender<ServerMsg>) -> Self {
+        Self {
+            id,
+            token,
+            name,
+            is_bot: false,
+            connected: true,
+            tx: Some(tx),
+            alive: true,
+            placement: None,
+            kos: 0,
+            badge_bits: 0,
+            lines_cleared: 0,
+            attacks_sent: 0,
+            stack_height: 0,
+            snapshot: vec![0; 200],
+            hold_piece: None,
+            next_pieces: Vec::new(),
+            b2b: false,
+            combo: 0,
+            target_mode: TargetMode::Random,
+            manual_target_id: None,
+            resolved_targets: Vec::new(),
+            recent_attackers: HashMap::new(),
+            last_attacker: None,
+            garbage_queue: GarbageQueue::default(),
+            bot_state: None,
+        }
+    }
+
+    fn new_bot(id: String, name: String, difficulty: BotDifficulty, seed: u64, offset_ms: u32) -> Self {
+        let board = Board::new(seed);
+        let snapshot = board.visible_snapshot_with_active();
+        let next_pieces = board.bag.peek_n(6).into_iter().map(|p| p.color_id()).collect();
+        Self {
+            id,
+            token: String::new(),
+            name,
+            is_bot: true,
+            connected: true,
+            tx: None,
+            alive: true,
+            placement: None,
+            kos: 0,
+            badge_bits: 0,
+            lines_cleared: 0,
+            attacks_sent: 0,
+            stack_height: 0,
+            snapshot,
+            hold_piece: None,
+            next_pieces,
+            b2b: false,
+            combo: 0,
+            target_mode: TargetMode::Random,
+            manual_target_id: None,
+            resolved_targets: Vec::new(),
+            recent_attackers: HashMap::new(),
+            last_attacker: None,
+            garbage_queue: GarbageQueue::default(),
+            bot_state: Some((board, BotBrain::new(difficulty, offset_ms))),
+        }
+    }
+
+    fn reset_for_match(&mut self, seed: u64, bot_difficulty: BotDifficulty, idx: usize) {
+        self.alive = true;
+        self.placement = None;
+        self.kos = 0;
+        self.badge_bits = 0;
+        self.lines_cleared = 0;
+        self.attacks_sent = 0;
+        self.stack_height = 0;
+        self.snapshot = vec![0; 200];
+        self.hold_piece = None;
+        self.next_pieces.clear();
+        self.b2b = false;
+        self.combo = 0;
+        self.target_mode = TargetMode::Random;
+        self.manual_target_id = None;
+        self.resolved_targets.clear();
+        self.recent_attackers.clear();
+        self.last_attacker = None;
+        self.garbage_queue = GarbageQueue::default();
+
+        if self.is_bot {
+            let board = Board::new(seed);
+            self.snapshot = board.visible_snapshot_with_active();
+            self.next_pieces = board.bag.peek_n(6).into_iter().map(|p| p.color_id()).collect();
+            self.bot_state = Some((board, BotBrain::new(bot_difficulty, (idx as u32) * 110)));
+        } else {
+            self.bot_state = None;
+        }
+    }
+
+    fn send(&self, msg: ServerMsg) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(msg);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RoomHandle {
+    pub code: String,
+    pub cmd_tx: mpsc::UnboundedSender<RoomCommand>,
+}
+
+pub struct RoomRegistry {
+    rooms: DashMap<String, RoomHandle>,
+}
+
+impl RoomRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            rooms: DashMap::new(),
+        })
+    }
+
+    pub fn create_room(&self) -> RoomHandle {
+        loop {
+            let code = generate_room_code();
+            if self.rooms.contains_key(&code) {
+                continue;
+            }
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let handle = RoomHandle {
+                code: code.clone(),
+                cmd_tx,
+            };
+            self.rooms.insert(code.clone(), handle.clone());
+            tokio::spawn(run_room_actor(code, cmd_rx));
+            return handle;
+        }
+    }
+
+    pub fn get_room(&self, code: &str) -> Option<RoomHandle> {
+        self.rooms.get(&code.to_uppercase()).map(|r| r.value().clone())
+    }
+}
+
+fn generate_room_code() -> String {
+    const CHARS: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    let mut rng = rand::thread_rng();
+    (0..4)
+        .map(|_| CHARS[rng.gen_range(0..CHARS.len())] as char)
+        .collect()
+}
+
+struct RoomState {
+    code: String,
+    phase: RoomPhase,
+    bot_difficulty: BotDifficulty,
+    match_seed: u64,
+    players: Vec<PlayerSlot>,
+    tv_conns: HashMap<String, mpsc::UnboundedSender<ServerMsg>>,
+
+    countdown_remaining_ms: u32,
+    last_countdown_sec: u8,
+
+    match_started_at: Option<Instant>,
+    accel_started_at: Option<Instant>,
+    gravity_level: u8,
+
+    hole_rng: StdRng,
+    current_hole_col: u8,
+    next_id_seq: u32,
+
+    recent_beams: Vec<AttackBeam>,
+    recent_kos: Vec<KoEvent>,
+}
+
+impl RoomState {
+    fn new(code: String) -> Self {
+        Self {
+            code,
+            phase: RoomPhase::Lobby,
+            bot_difficulty: BotDifficulty::Normal,
+            match_seed: 1,
+            players: Vec::new(),
+            tv_conns: HashMap::new(),
+            countdown_remaining_ms: 0,
+            last_countdown_sec: 0,
+            match_started_at: None,
+            accel_started_at: None,
+            gravity_level: 1,
+            hole_rng: StdRng::from_entropy(),
+            current_hole_col: 4,
+            next_id_seq: 1,
+            recent_beams: Vec::new(),
+            recent_kos: Vec::new(),
+        }
+    }
+
+    fn alive_count(&self) -> usize {
+        self.players.iter().filter(|p| p.alive).count()
+    }
+
+    fn next_hole(&mut self) -> u8 {
+        // Tetris 99 garbage stays relatively clean, shifting column occasionally between attacks
+        if self.hole_rng.gen_bool(0.35) {
+            self.current_hole_col = self.hole_rng.gen_range(0..10);
+        }
+        self.current_hole_col
+    }
+
+    fn broadcast_tv(&mut self) {
+        if self.tv_conns.is_empty() {
+            return;
+        }
+        let alive_count = self.alive_count();
+        let total_players = self.players.len();
+        let gravity_frames = gravity_frames_per_row(self.gravity_level);
+
+        let players: Vec<TvPlayerView> = self
+            .players
+            .iter()
+            .map(|p| {
+                let attacker_count = self.attacker_count_for(&p.id);
+                TvPlayerView {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    is_bot: p.is_bot,
+                    connected: p.connected,
+                    alive: p.alive,
+                    placement: p.placement,
+                    kos: p.kos,
+                    badges: badge_tier(p.badge_bits),
+                    badge_bits: p.badge_bits,
+                    badge_boost_pct: badge_boost_percent(p.badge_bits),
+                    stack_height: p.stack_height,
+                    pending_garbage: p.garbage_queue.total_lines(),
+                    pending_chunks: p.garbage_queue.chunks.iter().cloned().collect(),
+                    target_mode: p.target_mode,
+                    resolved_targets: p.resolved_targets.clone(),
+                    attacker_count,
+                    hold_piece: p.hold_piece,
+                    next_pieces: p.next_pieces.clone(),
+                    combo: p.combo,
+                    b2b: p.b2b,
+                    lines_cleared: p.lines_cleared,
+                    attacks_sent: p.attacks_sent,
+                    board: p.snapshot.clone(),
+                }
+            })
+            .collect();
+
+        let msg = ServerMsg::TvState {
+            room_code: self.code.clone(),
+            phase: self.phase,
+            countdown_secs: self.last_countdown_sec,
+            alive_count,
+            total_players,
+            gravity_level: self.gravity_level,
+            gravity_frames,
+            bot_difficulty: self.bot_difficulty,
+            players,
+            recent_beams: std::mem::take(&mut self.recent_beams),
+            recent_kos: self.recent_kos.clone(),
+        };
+
+        self.tv_conns.retain(|_, tx| tx.send(msg.clone()).is_ok());
+    }
+
+    fn broadcast_players(&self) {
+        let alive_count = self.alive_count();
+        let total_players = self.players.len();
+        let gravity_frames = gravity_frames_per_row(self.gravity_level);
+
+        for p in &self.players {
+            if p.is_bot || !p.connected {
+                continue;
+            }
+            let attacker_count = self.attacker_count_for(&p.id);
+            let roster: Vec<RosterTargetChip> = self
+                .players
+                .iter()
+                .filter(|other| other.id != p.id)
+                .map(|other| RosterTargetChip {
+                    id: other.id.clone(),
+                    name: other.name.clone(),
+                    is_bot: other.is_bot,
+                    alive: other.alive,
+                    stack_height: other.stack_height,
+                    badges: badge_tier(other.badge_bits),
+                    badge_bits: other.badge_bits,
+                    targeting_me: other.alive && other.resolved_targets.contains(&p.id),
+                    kos: other.kos,
+                })
+                .collect();
+
+            p.send(ServerMsg::PlayerState {
+                phase: self.phase,
+                alive_count,
+                total_players,
+                gravity_level: self.gravity_level,
+                gravity_frames,
+                you_alive: p.alive,
+                placement: p.placement,
+                kos: p.kos,
+                badges: badge_tier(p.badge_bits),
+                badge_bits: p.badge_bits,
+                badge_boost_pct: badge_boost_percent(p.badge_bits),
+                target_mode: p.target_mode,
+                manual_target_id: p.manual_target_id.clone(),
+                resolved_targets: p.resolved_targets.clone(),
+                attacker_count,
+                pending_chunks: p.garbage_queue.chunks.iter().cloned().collect(),
+                roster,
+            });
+        }
+    }
+
+    fn attacker_count_for(&self, victim_id: &str) -> usize {
+        let mut set: HashSet<&str> = HashSet::new();
+        for other in &self.players {
+            if other.alive && other.id != victim_id && other.resolved_targets.iter().any(|t| t == victim_id) {
+                set.insert(other.id.as_str());
+            }
+        }
+        if let Some(victim) = self.players.iter().find(|p| p.id == victim_id) {
+            let now = Instant::now();
+            for (att_id, at) in &victim.recent_attackers {
+                if now.duration_since(*at) <= Duration::from_secs(6)
+                    && self.players.iter().any(|p| p.id == *att_id && p.alive)
+                {
+                    set.insert(att_id.as_str());
+                }
+            }
+        }
+        set.len()
+    }
+
+    fn recompute_targets(&mut self) {
+        let alive_ids: Vec<String> = self
+            .players
+            .iter()
+            .filter(|p| p.alive)
+            .map(|p| p.id.clone())
+            .collect();
+
+        if alive_ids.len() <= 1 {
+            for p in &mut self.players {
+                p.resolved_targets.clear();
+            }
+            return;
+        }
+
+        // Snapshot living players metadata for target resolution
+        let meta: Vec<(String, u8, u8, u32, Vec<String>, Vec<String>)> = self
+            .players
+            .iter()
+            .map(|p| {
+                let now = Instant::now();
+                let recent: Vec<String> = p
+                    .recent_attackers
+                    .iter()
+                    .filter(|(_, at)| now.duration_since(**at) <= Duration::from_secs(6))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                (
+                    p.id.clone(),
+                    p.stack_height,
+                    p.garbage_queue.total_lines(),
+                    p.badge_bits,
+                    p.resolved_targets.clone(),
+                    recent,
+                )
+            })
+            .collect();
+
+        let mut rng = rand::thread_rng();
+
+        for p in &mut self.players {
+            if !p.alive {
+                p.resolved_targets.clear();
+                continue;
+            }
+            let candidates: Vec<&(String, u8, u8, u32, Vec<String>, Vec<String>)> = meta
+                .iter()
+                .filter(|(id, ..)| *id != p.id && alive_ids.contains(id))
+                .collect();
+            if candidates.is_empty() {
+                p.resolved_targets.clear();
+                continue;
+            }
+
+            p.resolved_targets = match p.target_mode {
+                TargetMode::Manual => {
+                    if let Some(tid) = &p.manual_target_id {
+                        if alive_ids.contains(tid) && tid != &p.id {
+                            vec![tid.clone()]
+                        } else {
+                            let pick = &candidates[rng.gen_range(0..candidates.len())].0;
+                            p.manual_target_id = Some(pick.clone());
+                            vec![pick.clone()]
+                        }
+                    } else {
+                        let pick = &candidates[rng.gen_range(0..candidates.len())].0;
+                        p.manual_target_id = Some(pick.clone());
+                        vec![pick.clone()]
+                    }
+                }
+                TargetMode::Random => {
+                    // Keep existing random target while they are still alive
+                    if let Some(existing) = p.resolved_targets.first() {
+                        if p.resolved_targets.len() == 1 && alive_ids.contains(existing) && existing != &p.id {
+                            continue;
+                        }
+                    }
+                    let pick = &candidates[rng.gen_range(0..candidates.len())].0;
+                    vec![pick.clone()]
+                }
+                TargetMode::Kos => {
+                    let best = candidates
+                        .iter()
+                        .max_by_key(|(_, h, pg, ..)| (*h, *pg))
+                        .unwrap();
+                    vec![best.0.clone()]
+                }
+                TargetMode::Badges => {
+                    let best = candidates
+                        .iter()
+                        .max_by_key(|(_, h, _, bits, ..)| (*bits, *h))
+                        .unwrap();
+                    vec![best.0.clone()]
+                }
+                TargetMode::Attackers => {
+                    let mut attackers: Vec<String> = candidates
+                        .iter()
+                        .filter(|(_, _, _, _, their_targets, _)| their_targets.contains(&p.id))
+                        .map(|(id, ..)| id.clone())
+                        .collect();
+                    if let Some((_, _, _, _, _, recent)) = meta.iter().find(|(id, ..)| *id == p.id) {
+                        for r in recent {
+                            if alive_ids.contains(r) && r != &p.id && !attackers.contains(r) {
+                                attackers.push(r.clone());
+                            }
+                        }
+                    }
+                    if attackers.is_empty() {
+                        // Fall back to existing or random single target until someone targets you
+                        if let Some(existing) = p.resolved_targets.first() {
+                            if alive_ids.contains(existing) && existing != &p.id {
+                                vec![existing.clone()]
+                            } else {
+                                vec![candidates[rng.gen_range(0..candidates.len())].0.clone()]
+                            }
+                        } else {
+                            vec![candidates[rng.gen_range(0..candidates.len())].0.clone()]
+                        }
+                    } else {
+                        attackers
+                    }
+                }
+            };
+        }
+    }
+
+    fn add_bots(&mut self, count: usize) {
+        if self.phase != RoomPhase::Lobby {
+            return;
+        }
+        let available = MAX_PLAYERS.saturating_sub(self.players.len());
+        let to_add = count.min(available);
+        let existing_names: HashSet<String> =
+            self.players.iter().map(|p| p.name.clone()).collect();
+
+        let mut pool: Vec<&str> = BOT_NAMES.to_vec();
+        pool.shuffle(&mut rand::thread_rng());
+
+        for i in 0..to_add {
+            let id = format!("b{}", self.next_id_seq);
+            self.next_id_seq += 1;
+            let base = pool
+                .iter()
+                .find(|&&n| !existing_names.contains(n) && !self.players.iter().any(|p| p.name == n))
+                .copied()
+                .unwrap_or("CPU");
+            let name = if self.players.iter().any(|p| p.name == base) {
+                format!("{base}-{}", self.next_id_seq)
+            } else {
+                base.to_string()
+            };
+            let seed = rand::random::<u64>();
+            let bot = PlayerSlot::new_bot(
+                id,
+                name,
+                self.bot_difficulty,
+                seed,
+                ((self.players.len() + i) as u32) * 95,
+            );
+            self.players.push(bot);
+        }
+    }
+
+    fn remove_bots(&mut self) {
+        if self.phase != RoomPhase::Lobby {
+            return;
+        }
+        self.players.retain(|p| !p.is_bot);
+    }
+
+    fn start_countdown(&mut self) {
+        if self.players.is_empty() {
+            return;
+        }
+        if self.phase != RoomPhase::Lobby && self.phase != RoomPhase::Results {
+            return;
+        }
+        self.match_seed = u64::from(rand::random::<u32>().max(1));
+        self.recent_beams.clear();
+        self.recent_kos.clear();
+        self.gravity_level = 1;
+        self.match_started_at = None;
+        self.accel_started_at = None;
+
+        for (idx, p) in self.players.iter_mut().enumerate() {
+            p.reset_for_match(self.match_seed, self.bot_difficulty, idx);
+        }
+
+        self.phase = RoomPhase::Countdown;
+        self.countdown_remaining_ms = 3000;
+        self.last_countdown_sec = 3;
+        self.recompute_targets();
+
+        for p in &self.players {
+            if !p.is_bot {
+                p.send(ServerMsg::CountdownTick { seconds: 3 });
+            }
+        }
+        self.broadcast_tv();
+        self.broadcast_players();
+    }
+
+    fn begin_playing(&mut self) {
+        self.phase = RoomPhase::Playing;
+        self.match_started_at = Some(Instant::now());
+        self.accel_started_at = None;
+        self.gravity_level = 1;
+        self.recompute_targets();
+
+        let total = self.players.len();
+        let frames = gravity_frames_per_row(1);
+        for p in &self.players {
+            if !p.is_bot {
+                p.send(ServerMsg::GameStarted {
+                    room_code: self.code.clone(),
+                    seed: self.match_seed,
+                    gravity_level: 1,
+                    gravity_frames: frames,
+                    total_players: total,
+                });
+            }
+        }
+        self.broadcast_tv();
+        self.broadcast_players();
+    }
+
+    fn handle_clear_and_attack(
+        &mut self,
+        attacker_idx: usize,
+        clear_kind: ClearKind,
+        perfect_clear: bool,
+        was_b2b: bool,
+        combo: u32,
+        lines_cleared_total: u32,
+    ) {
+        let attacker_id = self.players[attacker_idx].id.clone();
+        self.players[attacker_idx].lines_cleared = lines_cleared_total;
+
+        if clear_kind == ClearKind::None {
+            return;
+        }
+
+        let attacker_count = self.attacker_count_for(&attacker_id);
+        let badge_bits = self.players[attacker_idx].badge_bits;
+        let breakdown = calculate_attack(
+            clear_kind,
+            was_b2b,
+            combo,
+            perfect_clear,
+            attacker_count,
+            badge_bits,
+        );
+
+        let (canceled, net_send) = self.players[attacker_idx]
+            .garbage_queue
+            .cancel(breakdown.total_attack);
+
+        let targets = self.players[attacker_idx].resolved_targets.clone();
+        let mut sent_total = 0u8;
+
+        if net_send > 0 && !targets.is_empty() {
+            let hole_col = self.next_hole();
+            let mut label = clear_kind.label().to_string();
+            if was_b2b && clear_kind.is_difficult() {
+                label = format!("B2B {label}");
+            }
+            if combo >= 1 {
+                label = format!("{label} • {}x", combo);
+            }
+
+            let now = Instant::now();
+            for tid in &targets {
+                if let Some(victim) = self.players.iter_mut().find(|p| p.id == *tid && p.alive) {
+                    let accepted = victim
+                        .garbage_queue
+                        .enqueue(attacker_id.clone(), net_send, hole_col);
+                    victim.recent_attackers.insert(attacker_id.clone(), now);
+                    victim.last_attacker = Some(attacker_id.clone());
+                    if accepted > 0 {
+                        sent_total = sent_total.max(accepted);
+                    }
+                    self.recent_beams.push(AttackBeam {
+                        from_id: attacker_id.clone(),
+                        to_id: tid.clone(),
+                        lines: net_send,
+                        label: label.clone(),
+                    });
+                }
+            }
+            self.players[attacker_idx].attacks_sent += u32::from(net_send) * (targets.len() as u32);
+        }
+
+        if !self.players[attacker_idx].is_bot {
+            self.players[attacker_idx].send(ServerMsg::AttackFeedback {
+                clear_label: clear_kind.label().to_string(),
+                total_attack: breakdown.total_attack,
+                canceled,
+                sent: if sent_total > 0 { net_send } else { 0 },
+                combo,
+                b2b: was_b2b && clear_kind.is_difficult(),
+            });
+        }
+    }
+
+    fn eliminate_player(&mut self, victim_idx: usize) {
+        if !self.players[victim_idx].alive {
+            return;
+        }
+        let alive_before = self.alive_count();
+        self.players[victim_idx].alive = false;
+        self.players[victim_idx].placement = Some(alive_before);
+
+        let victim_id = self.players[victim_idx].id.clone();
+        let victim_name = self.players[victim_idx].name.clone();
+        let victim_bits = self.players[victim_idx].badge_bits;
+
+        let killer_id = self.players[victim_idx]
+            .garbage_queue
+            .front_attacker()
+            .map(|s| s.to_string())
+            .or_else(|| self.players[victim_idx].last_attacker.clone());
+
+        let mut killer_name = None;
+        let transferred = 1 + victim_bits;
+
+        if let Some(ref kid) = killer_id {
+            if let Some(killer) = self.players.iter_mut().find(|p| p.id == *kid && p.alive) {
+                killer.kos += 1;
+                killer.badge_bits += transferred;
+                killer_name = Some(killer.name.clone());
+            }
+        }
+
+        self.recent_kos.insert(
+            0,
+            KoEvent {
+                victim_id,
+                victim_name,
+                killer_id,
+                killer_name,
+                placement: alive_before,
+                badges_transferred: transferred,
+            },
+        );
+        self.recent_kos.truncate(8);
+
+        self.recompute_targets();
+        self.check_match_end();
+    }
+
+    fn check_match_end(&mut self) {
+        if self.phase != RoomPhase::Playing {
+            return;
+        }
+        let alive_indices: Vec<usize> = self
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.alive)
+            .map(|(i, _)| i)
+            .collect();
+
+        let total = self.players.len();
+        let should_finish = (total > 1 && alive_indices.len() <= 1) || (total <= 1 && alive_indices.is_empty());
+
+        if should_finish {
+            if alive_indices.len() == 1 {
+                let winner_idx = alive_indices[0];
+                self.players[winner_idx].placement = Some(1);
+            }
+            self.phase = RoomPhase::Results;
+            let mut standings: Vec<PlayerLobbyInfo> = self
+                .players
+                .iter()
+                .map(|p| PlayerLobbyInfo {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    is_bot: p.is_bot,
+                    connected: p.connected,
+                    alive: p.alive,
+                    kos: p.kos,
+                    badges: badge_tier(p.badge_bits),
+                    badge_bits: p.badge_bits,
+                    badge_boost_pct: badge_boost_percent(p.badge_bits),
+                    placement: p.placement,
+                    lines_cleared: p.lines_cleared,
+                    attacks_sent: p.attacks_sent,
+                })
+                .collect();
+            standings.sort_by_key(|s| s.placement.unwrap_or(99));
+
+            for p in &self.players {
+                if !p.is_bot {
+                    p.send(ServerMsg::MatchResults {
+                        standings: standings.clone(),
+                    });
+                }
+            }
+            self.broadcast_tv();
+            self.broadcast_players();
+        }
+    }
+
+    fn tick(&mut self, dt_ms: u32) {
+        match self.phase {
+            RoomPhase::Lobby | RoomPhase::Results => {}
+            RoomPhase::Countdown => {
+                self.countdown_remaining_ms = self.countdown_remaining_ms.saturating_sub(dt_ms);
+                let sec = ((self.countdown_remaining_ms + 999) / 1000) as u8;
+                if self.countdown_remaining_ms == 0 {
+                    self.last_countdown_sec = 0;
+                    self.begin_playing();
+                } else if sec != self.last_countdown_sec {
+                    self.last_countdown_sec = sec;
+                    for p in &self.players {
+                        if !p.is_bot {
+                            p.send(ServerMsg::CountdownTick { seconds: sec });
+                        }
+                    }
+                }
+            }
+            RoomPhase::Playing => {
+                let alive = self.alive_count();
+                // Trigger accelerated gravity at Top 10 or after 45s match time
+                if self.accel_started_at.is_none() {
+                    let hit_top10 = alive <= 10 && self.players.len() > 1;
+                    let hit_time = self
+                        .match_started_at
+                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(45));
+                    if hit_top10 || hit_time {
+                        self.accel_started_at = Some(Instant::now());
+                    }
+                }
+                if let Some(accel_at) = self.accel_started_at {
+                    self.gravity_level = gravity_level(accel_at.elapsed().as_secs());
+                }
+
+                // Tick garbage queues
+                for p in &mut self.players {
+                    if p.alive {
+                        p.garbage_queue.tick(dt_ms, alive.max(1));
+                    }
+                }
+
+                // Step bots
+                let mut bot_outcomes: Vec<(usize, crate::tetris::LockOutcome, u32)> = Vec::new();
+                let mut bot_retarget: Vec<(usize, TargetMode)> = Vec::new();
+                let mut bot_garbage_dead: Vec<usize> = Vec::new();
+
+                for idx in 0..self.players.len() {
+                    if !self.players[idx].is_bot || !self.players[idx].alive {
+                        continue;
+                    }
+                    let id = self.players[idx].id.clone();
+                    let attackers = self.attacker_count_for(&id);
+                    let pending_total = self.players[idx].garbage_queue.total_lines();
+
+                    let bot_step = if let Some((ref mut board, ref mut brain)) = self.players[idx].bot_state {
+                        brain.target_rethink_ms += dt_ms;
+                        if brain.target_rethink_ms >= 3500 {
+                            brain.target_rethink_ms = 0;
+                            if let Some(mode) = brain.pick_target_mode(pending_total, attackers) {
+                                bot_retarget.push((idx, mode));
+                            }
+                        }
+
+                        brain.elapsed_ms += dt_ms;
+                        let interval = brain.difficulty.move_interval_ms();
+                        if brain.elapsed_ms >= interval {
+                            brain.elapsed_ms -= interval;
+                            let outcome = brain.play_best_move(board, pending_total);
+                            Some((
+                                outcome,
+                                board.lines_cleared_total,
+                                board.stack_height(),
+                                board.b2b,
+                                board.combo.unwrap_or(0),
+                                board.hold.map(|h| h.color_id()),
+                                board.bag.peek_n(6).into_iter().map(|k| k.color_id()).collect::<Vec<u8>>(),
+                                board.visible_snapshot_with_active(),
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some((outcome, lines_total, stack_h, b2b, combo, hold, next_p, snap)) = bot_step {
+                        let slot = &mut self.players[idx];
+                        slot.stack_height = stack_h;
+                        slot.b2b = b2b;
+                        slot.combo = combo;
+                        slot.hold_piece = hold;
+                        slot.next_pieces = next_p;
+                        slot.snapshot = snap;
+                        bot_outcomes.push((idx, outcome, lines_total));
+                    }
+                }
+
+                for (idx, mode) in bot_retarget {
+                    self.players[idx].target_mode = mode;
+                }
+                self.recompute_targets();
+
+                for (idx, outcome, lines_total) in bot_outcomes {
+                    if outcome.lines_cleared > 0 {
+                        self.handle_clear_and_attack(
+                            idx,
+                            outcome.clear_kind,
+                            outcome.perfect_clear,
+                            outcome.was_b2b_before,
+                            outcome.combo_at_clear,
+                            lines_total,
+                        );
+                    } else if let Some(chunk) = self.players[idx].garbage_queue.pop_ready_attack() {
+                        self.players[idx].last_attacker = Some(chunk.attacker_id.clone());
+                        let insert_res = if let Some((ref mut board, _)) = self.players[idx].bot_state {
+                            let topped = board.insert_garbage(chunk.lines, chunk.hole_col);
+                            Some((
+                                topped,
+                                board.stack_height(),
+                                board.visible_snapshot_with_active(),
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some((topped, stack_h, snap)) = insert_res {
+                            let slot = &mut self.players[idx];
+                            slot.stack_height = stack_h;
+                            slot.snapshot = snap;
+                            if topped {
+                                bot_garbage_dead.push(idx);
+                            }
+                        }
+                    }
+
+                    if outcome.topped_out {
+                        self.eliminate_player(idx);
+                    }
+                }
+
+                for idx in bot_garbage_dead {
+                    self.eliminate_player(idx);
+                }
+            }
+        }
+    }
+}
+
+async fn run_room_actor(code: String, mut cmd_rx: mpsc::UnboundedReceiver<RoomCommand>) {
+    let mut state = RoomState::new(code);
+    let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
+    let mut tick_counter: u32 = 0;
+
+    loop {
+        tokio::select! {
+            Some(cmd) = cmd_rx.recv() => {
+                match cmd {
+                    RoomCommand::AttachTv { conn_id, tx } => {
+                        let _ = tx.send(ServerMsg::RoomJoined {
+                            room_code: state.code.clone(),
+                            role: "tv".to_string(),
+                            player_id: None,
+                            player_token: None,
+                            tv_token: None,
+                            phase: state.phase,
+                            bot_difficulty: state.bot_difficulty,
+                        });
+                        state.tv_conns.insert(conn_id, tx);
+                        state.broadcast_tv();
+                    }
+                    RoomCommand::DetachTv { conn_id } => {
+                        state.tv_conns.remove(&conn_id);
+                    }
+                    RoomCommand::JoinPlayer { name, token, tx } => {
+                        let clean_name = name.trim();
+                        let display_name = if clean_name.is_empty() {
+                            format!("Player {}", state.players.len() + 1)
+                        } else {
+                            clean_name.chars().take(14).collect()
+                        };
+
+                        // Reconnect existing player if matching token
+                        if let Some(ref tok) = token {
+                            let total_players = state.players.len();
+                            if let Some(existing) = state.players.iter_mut().find(|p| !p.is_bot && p.token == *tok) {
+                                existing.connected = true;
+                                existing.tx = Some(tx);
+                                existing.send(ServerMsg::RoomJoined {
+                                    room_code: state.code.clone(),
+                                    role: "player".to_string(),
+                                    player_id: Some(existing.id.clone()),
+                                    player_token: Some(existing.token.clone()),
+                                    tv_token: None,
+                                    phase: state.phase,
+                                    bot_difficulty: state.bot_difficulty,
+                                });
+                                if state.phase == RoomPhase::Playing {
+                                    existing.send(ServerMsg::GameStarted {
+                                        room_code: state.code.clone(),
+                                        seed: state.match_seed,
+                                        gravity_level: state.gravity_level,
+                                        gravity_frames: gravity_frames_per_row(state.gravity_level),
+                                        total_players,
+                                    });
+                                }
+                                state.broadcast_tv();
+                                state.broadcast_players();
+                                continue;
+                            }
+                        }
+
+                        if state.phase != RoomPhase::Lobby {
+                            let _ = tx.send(ServerMsg::Error {
+                                message: "Match already in progress—wait for the next round!".to_string(),
+                            });
+                            continue;
+                        }
+
+                        if state.players.len() >= MAX_PLAYERS {
+                            // Evict one bot if a human wants to join a full lobby
+                            if let Some(bot_pos) = state.players.iter().rposition(|p| p.is_bot) {
+                                state.players.remove(bot_pos);
+                            } else {
+                                let _ = tx.send(ServerMsg::Error {
+                                    message: "Room is full (20/20 human players).".to_string(),
+                                });
+                                continue;
+                            }
+                        }
+
+                        let pid = format!("p{}", state.next_id_seq);
+                        state.next_id_seq += 1;
+                        let ptoken = Uuid::new_v4().to_string();
+                        let player = PlayerSlot::new_human(pid.clone(), ptoken.clone(), display_name, tx);
+                        player.send(ServerMsg::RoomJoined {
+                            room_code: state.code.clone(),
+                            role: "player".to_string(),
+                            player_id: Some(pid),
+                            player_token: Some(ptoken),
+                            tv_token: None,
+                            phase: state.phase,
+                            bot_difficulty: state.bot_difficulty,
+                        });
+                        state.players.push(player);
+                        state.broadcast_tv();
+                        state.broadcast_players();
+                    }
+                    RoomCommand::DetachPlayer { player_id } => {
+                        if let Some(p) = state.players.iter_mut().find(|p| p.id == player_id) {
+                            p.connected = false;
+                            p.tx = None;
+                        }
+                        if state.phase == RoomPhase::Lobby {
+                            state.players.retain(|p| p.id != player_id);
+                        }
+                        state.broadcast_tv();
+                        state.broadcast_players();
+                    }
+                    RoomCommand::ClientAction { player_id, is_tv: _, msg } => {
+                        match msg {
+                            ClientMsg::AddBots { count } => {
+                                state.add_bots(count);
+                                state.broadcast_tv();
+                                state.broadcast_players();
+                            }
+                            ClientMsg::FillBots => {
+                                let needed = MAX_PLAYERS.saturating_sub(state.players.len());
+                                state.add_bots(needed);
+                                state.broadcast_tv();
+                                state.broadcast_players();
+                            }
+                            ClientMsg::RemoveBots => {
+                                state.remove_bots();
+                                state.broadcast_tv();
+                                state.broadcast_players();
+                            }
+                            ClientMsg::SetBotDifficulty { difficulty } => {
+                                state.bot_difficulty = difficulty;
+                                for p in &mut state.players {
+                                    if let Some((_, ref mut brain)) = p.bot_state {
+                                        brain.difficulty = difficulty;
+                                    }
+                                }
+                                state.broadcast_tv();
+                            }
+                            ClientMsg::StartGame => {
+                                state.start_countdown();
+                            }
+                            ClientMsg::ReturnToLobby => {
+                                state.phase = RoomPhase::Lobby;
+                                for p in &mut state.players {
+                                    p.alive = true;
+                                    p.placement = None;
+                                    p.garbage_queue = GarbageQueue::default();
+                                }
+                                state.broadcast_tv();
+                                state.broadcast_players();
+                            }
+                            ClientMsg::SetTargetMode { mode, target_id } => {
+                                if let Some(pid) = player_id {
+                                    if let Some(p) = state.players.iter_mut().find(|p| p.id == pid) {
+                                        p.target_mode = mode;
+                                        p.manual_target_id = target_id;
+                                        // Force re-roll if Random was explicitly clicked
+                                        if mode == TargetMode::Random {
+                                            p.resolved_targets.clear();
+                                        }
+                                    }
+                                    state.recompute_targets();
+                                    state.broadcast_players();
+                                }
+                            }
+                            ClientMsg::PlayerSnapshot {
+                                board,
+                                stack_height,
+                                hold_piece,
+                                next_pieces,
+                                b2b,
+                                combo,
+                            } => {
+                                if let Some(pid) = player_id {
+                                    if let Some(p) = state.players.iter_mut().find(|p| p.id == pid) {
+                                        if board.len() == 200 {
+                                            p.snapshot = board;
+                                        }
+                                        p.stack_height = stack_height;
+                                        p.hold_piece = hold_piece;
+                                        p.next_pieces = next_pieces;
+                                        p.b2b = b2b;
+                                        p.combo = combo;
+                                    }
+                                }
+                            }
+                            ClientMsg::PieceLocked {
+                                clear_kind,
+                                perfect_clear,
+                                was_b2b,
+                                combo,
+                                lines_cleared_total,
+                            } => {
+                                if state.phase != RoomPhase::Playing {
+                                    continue;
+                                }
+                                if let Some(pid) = player_id {
+                                    if let Some(idx) = state.players.iter().position(|p| p.id == pid && p.alive) {
+                                        if clear_kind != ClearKind::None {
+                                            state.handle_clear_and_attack(
+                                                idx,
+                                                clear_kind,
+                                                perfect_clear,
+                                                was_b2b,
+                                                combo,
+                                                lines_cleared_total,
+                                            );
+                                        } else if let Some(chunk) = state.players[idx].garbage_queue.pop_ready_attack() {
+                                            state.players[idx].last_attacker = Some(chunk.attacker_id.clone());
+                                            state.players[idx].send(ServerMsg::ApplyGarbage {
+                                                lines: chunk.lines,
+                                                hole_col: chunk.hole_col,
+                                                attacker_id: chunk.attacker_id,
+                                            });
+                                        }
+                                        state.recompute_targets();
+                                        state.broadcast_players();
+                                    }
+                                }
+                            }
+                            ClientMsg::PlayerTopOut => {
+                                if state.phase == RoomPhase::Playing {
+                                    if let Some(pid) = player_id {
+                                        if let Some(idx) = state.players.iter().position(|p| p.id == pid && p.alive) {
+                                            state.eliminate_player(idx);
+                                            state.broadcast_tv();
+                                            state.broadcast_players();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ = tick_interval.tick() => {
+                tick_counter = tick_counter.wrapping_add(1);
+                state.tick(50);
+
+                // Broadcast TV at 10 Hz (every 100ms) and Players at 5 Hz (every 200ms)
+                if state.phase == RoomPhase::Playing || state.phase == RoomPhase::Countdown {
+                    if tick_counter % 2 == 0 {
+                        state.broadcast_tv();
+                    }
+                    if tick_counter % 4 == 0 {
+                        state.broadcast_players();
+                    }
+                }
+            }
+        }
+    }
+}

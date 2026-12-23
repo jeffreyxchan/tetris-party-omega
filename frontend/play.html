@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Tetris 99 Party — Phone Controller</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body class="play-page">
+  <!-- Join View -->
+  <section id="joinView" class="play-join-wrap card">
+    <h1 style="margin: 0 0 6px; font-size: 1.5rem;">Join Battle Lobby</h1>
+    <p style="margin: 0 0 16px; color: var(--text-muted); font-size: 0.92rem;">
+      Enter the 4-letter code from the TV screen and choose a nickname.
+    </p>
+    <form id="joinForm" class="join-form">
+      <input id="joinCodeInput" class="code-input" type="text" maxlength="4" placeholder="ROOM CODE" required />
+      <input id="joinNameInput" type="text" maxlength="14" placeholder="Your Nickname" required />
+      <div id="joinError" style="color: var(--danger); font-size: 0.85rem;" class="hidden"></div>
+      <button type="submit" class="btn btn-primary">Enter Lobby</button>
+    </form>
+  </section>
+
+  <!-- Active Game / Controller View -->
+  <div id="gameView" class="hidden" style="display:flex; flex-direction:column; height:100%; width:100%;">
+    <header class="play-hud">
+      <div class="play-stats-row">
+        <div class="play-stat-pills">
+          <span class="mini-pill mono" id="hudAlive">1 / 20</span>
+          <span class="mini-pill mono" id="hudKos">KO 0</span>
+          <span class="mini-pill mono gold" id="hudBadges">+0%</span>
+          <span class="mini-pill mono hidden" id="hudAttacked">! 0</span>
+        </div>
+        <div class="play-stat-pills">
+          <span class="mini-pill mono" id="hudLevel">LV 1</span>
+          <span class="mini-pill mono" id="hudRoom">----</span>
+        </div>
+      </div>
+
+      <div class="target-mode-row" role="group" aria-label="Target mode">
+        <button class="tmode-btn active" data-mode="random">Random</button>
+        <button class="tmode-btn" data-mode="attackers">Attackers</button>
+        <button class="tmode-btn" data-mode="kos">KOs</button>
+        <button class="tmode-btn" data-mode="badges">Badges</button>
+      </div>
+
+      <div id="targetChips" class="target-chips-strip" aria-label="Tap rival to target manually"></div>
+    </header>
+
+    <main class="play-stage">
+      <div class="side-col">
+        <div class="preview-box">
+          <span class="preview-label">HOLD</span>
+          <canvas id="holdCanvas" width="52" height="44"></canvas>
+        </div>
+        <div style="font-size:0.68rem; color:var(--text-muted); text-align:center;" class="mono">
+          <div id="comboBadge"></div>
+          <div id="b2bBadge" style="color:var(--accent);"></div>
+        </div>
+      </div>
+
+      <div class="board-shell">
+        <canvas id="garbageMeterCanvas" width="12" height="360"></canvas>
+        <canvas id="playerBoardCanvas" width="200" height="400"></canvas>
+        <div id="boardCallout" class="board-callout"></div>
+      </div>
+
+      <div class="side-col">
+        <div class="preview-box">
+          <span class="preview-label">NEXT</span>
+          <canvas id="nextCanvas" width="52" height="190"></canvas>
+        </div>
+      </div>
+    </main>
+
+    <footer class="play-controls">
+      <div class="pad-left">
+        <button id="btnLeft" class="ctrl-btn" aria-label="Move Left">◀</button>
+        <button id="btnSoftDrop" class="ctrl-btn" aria-label="Soft Drop">▼</button>
+        <button id="btnRight" class="ctrl-btn" aria-label="Move Right">▶</button>
+        <button id="btnHardDrop" class="ctrl-btn drop wide" aria-label="Hard Drop">⤓ HARD DROP</button>
+      </div>
+      <div class="pad-right">
+        <button id="btnRotCCW" class="ctrl-btn" aria-label="Rotate Counter-Clockwise">⟲</button>
+        <button id="btnRotCW" class="ctrl-btn" aria-label="Rotate Clockwise">⟳</button>
+        <button id="btnHold" class="ctrl-btn hold" style="grid-column: span 2;" aria-label="Hold Piece">HOLD PIECE</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Lobby / Countdown / KO / Results Modal -->
+  <div id="playModal" class="play-modal hidden">
+    <div class="card" style="width: min(380px, 100%); text-align: center;">
+      <h2 id="modalTitle" style="margin: 0 0 8px;">Waiting in Lobby</h2>
+      <p id="modalBody" style="margin: 0 0 16px; color: var(--text-muted); font-size: 0.94rem;"></p>
+      <div id="modalActions" style="display:flex; flex-direction:column; gap:8px;"></div>
+    </div>
+  </div>
+
+  <script src="./config.js"></script>
+  <script src="./tetris-client.js"></script>
+  <script src="./play.js"></script>
+</body>
+</html>
