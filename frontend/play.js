@@ -32,6 +32,7 @@
   const modalActions = document.getElementById('modalActions');
 
   let ws = null;
+  let shouldReconnect = true;
   let playerId = null;
   let currentPhase = 'lobby';
   let latestChunks = [];
@@ -169,6 +170,19 @@
     }
   }
 
+  function showClosedModal(message) {
+    shouldReconnect = false;
+    playModal.classList.remove('hidden');
+    modalTitle.textContent = 'Lobby Closed';
+    modalBody.textContent = message || 'This lobby was closed.';
+    modalActions.innerHTML = '';
+    const homeLink = document.createElement('a');
+    homeLink.className = 'btn btn-primary';
+    homeLink.href = window.T99Config.buildHomeUrl ? window.T99Config.buildHomeUrl() : './index.html';
+    homeLink.textContent = 'Back to Home';
+    modalActions.appendChild(homeLink);
+  }
+
   function connectPlayer(code, name) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -215,6 +229,12 @@
         sizeBoardToStage();
         currentPhase = msg.phase;
         updateModalForPhase(msg.phase, null);
+      } else if (msg.type === 'room_closed') {
+        receivedTerminal = true;
+        shouldReconnect = false;
+        playerId = null;
+        clearSession(roomCode);
+        showClosedModal(msg.message);
       } else if (msg.type === 'kicked') {
         receivedTerminal = true;
         shouldReconnect = false;

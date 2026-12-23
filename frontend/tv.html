@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Tetris Party Omega — TV Spectator Arena</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="./styles.css?v=2" />
+  <link rel="stylesheet" href="./styles.css?v=3" />
 </head>
 <body class="tv-page">
   <header class="tv-topbar">
@@ -107,6 +107,33 @@
           </div>
         </div>
       </section>
+
+      <!-- Closed Lobby Overlay -->
+      <section id="closedOverlay" class="tv-overlay hidden">
+        <div class="card" style="width: min(420px, 100%); text-align: center;">
+          <h2 style="margin: 0 0 8px;">Lobby Closed</h2>
+          <p id="closedMessage" style="margin: 0 0 18px; color: var(--text-muted); font-size: 0.94rem;">
+            This lobby was closed.
+          </p>
+          <a href="./index.html" class="btn btn-primary" style="width: 100%;">Back to Home</a>
+        </div>
+      </section>
+
+      <!-- Host Auth Overlay -->
+      <section id="authOverlay" class="tv-overlay hidden">
+        <div class="card" style="width: min(420px, 100%); text-align: center;">
+          <h2 style="margin: 0 0 8px;">Host Password Required</h2>
+          <p id="authMessage" style="margin: 0 0 16px; color: var(--text-muted); font-size: 0.92rem;">
+            Enter the host password to connect this TV screen to the lobby.
+          </p>
+          <form id="tvAuthForm" class="join-form" style="margin-bottom: 10px;">
+            <input id="tvAuthPasswordInput" type="password" autocomplete="current-password" placeholder="Host Password" required />
+            <div id="tvAuthError" class="host-error hidden"></div>
+            <button type="submit" class="btn btn-primary">Connect TV</button>
+          </form>
+          <a href="./index.html" class="btn btn-sm" style="width: 100%;">Back to Home</a>
+        </div>
+      </section>
     </div>
 
     <aside class="tv-sidebar">
@@ -119,8 +146,8 @@
     </aside>
   </main>
 
-  <script src="./config.js?v=2"></script>
-  <script src="./qr.js?v=2"></script>
-  <script src="./tv.js?v=2"></script>
+  <script src="./config.js?v=3"></script>
+  <script src="./qr.js?v=3"></script>
+  <script src="./tv.js?v=3"></script>
 </body>
 </html>

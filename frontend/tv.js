@@ -25,6 +25,13 @@
   const countdownOverlay = document.getElementById('countdownOverlay');
   const countdownNumber = document.getElementById('countdownNumber');
   const resultsOverlay = document.getElementById('resultsOverlay');
+  const closedOverlay = document.getElementById('closedOverlay');
+  const closedMessage = document.getElementById('closedMessage');
+  const authOverlay = document.getElementById('authOverlay');
+  const authMessage = document.getElementById('authMessage');
+  const tvAuthForm = document.getElementById('tvAuthForm');
+  const tvAuthPasswordInput = document.getElementById('tvAuthPasswordInput');
+  const tvAuthError = document.getElementById('tvAuthError');
   const lobbySlots = document.getElementById('lobbySlots');
   const lobbyCount = document.getElementById('lobbyCount');
   const botDiffSelect = document.getElementById('botDiffSelect');
@@ -38,6 +45,7 @@
   const ctx = arenaCanvas.getContext('2d');
 
   let ws = null;
+  let shouldReconnect = true;
   let latestState = null;
   let boardRects = new Map();
   let activeAnimations = [];
@@ -107,14 +115,69 @@
     isUnloading = true;
   });
 
+  function showClosed(message) {
+    shouldReconnect = false;
+    authOverlay.classList.add('hidden');
+    lobbyOverlay.classList.add('hidden');
+    countdownOverlay.classList.add('hidden');
+    resultsOverlay.classList.add('hidden');
+    backLobbyBtn.classList.add('hidden');
+    closedMessage.textContent = message || 'This lobby was closed.';
+    closedOverlay.classList.remove('hidden');
+  }
+
+  function showAuthPrompt(errorMsg = '') {
+    shouldReconnect = false;
+    lobbyOverlay.classList.add('hidden');
+    countdownOverlay.classList.add('hidden');
+    resultsOverlay.classList.add('hidden');
+    closedOverlay.classList.add('hidden');
+    if (errorMsg) {
+      tvAuthError.textContent = errorMsg;
+      tvAuthError.classList.remove('hidden');
+    } else {
+      tvAuthError.classList.add('hidden');
+    }
+    authMessage.textContent = roomCode
+      ? `Enter the host password to connect this TV screen to lobby ${roomCode}.`
+      : 'Enter the host password to connect this TV screen.';
+    authOverlay.classList.remove('hidden');
+    tvAuthPasswordInput.focus();
+  }
+
+  tvAuthForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const pw = tvAuthPasswordInput.value.trim();
+    if (!pw) return;
+    sessionStorage.setItem('t99_host_password', pw);
+    tvAuthPasswordInput.value = '';
+    tvAuthError.classList.add('hidden');
+    authOverlay.classList.add('hidden');
+    shouldReconnect = true;
+    connectWs();
+  });
+
   function connectWs() {
-    const qs = roomCode ? `role=tv&code=${encodeURIComponent(roomCode)}` : 'role=tv';
-    ws = new WebSocket(window.T99Config.wsUrl(`/ws?${qs}`));
+    if (!shouldReconnect) return;
+    const qs = new URLSearchParams({ role: 'tv' });
+    if (roomCode) {
+      qs.set('code', roomCode);
+      const savedToken = sessionStorage.getItem(`t99_tv_token_${roomCode}`);
+      if (savedToken) qs.set('tv_token', savedToken);
+    }
+    const savedHostPw = sessionStorage.getItem('t99_host_password');
+    if (savedHostPw) qs.set('host_password', savedHostPw);
+
+    ws = new WebSocket(window.T99Config.wsUrl(`/ws?${qs.toString()}`));
 
     ws.onmessage = (evt) => {
       const msg = JSON.parse(evt.data);
       if (msg.type === 'room_joined') {
+        authOverlay.classList.add('hidden');
         roomCode = msg.room_code;
+        if (msg.tv_token) {
+          sessionStorage.setItem(`t99_tv_token_${roomCode}`, msg.tv_token);
+        }
         const tvHref = window.T99Config.buildTvUrl(roomCode);
         if (window.location.href !== tvHref) {
           window.history.replaceState({}, '', tvHref);
@@ -123,13 +186,21 @@
         if (autoFill) {
           sendMsg({ type: 'fill_bots' });
         }
+      } else if (msg.type === 'room_closed') {
+        if (roomCode) sessionStorage.removeItem(`t99_tv_token_${roomCode}`);
+        showClosed(msg.message);
+      } else if (msg.type === 'error') {
+        if (roomCode) sessionStorage.removeItem(`t99_tv_token_${roomCode}`);
+        const hadPw = Boolean(sessionStorage.getItem('t99_host_password'));
+        sessionStorage.removeItem('t99_host_password');
+        showAuthPrompt(hadPw ? 'Incorrect host password. Please try again.' : '');
       } else if (msg.type === 'tv_state') {
         handleTvState(msg);
       }
     };
 
     ws.onclose = () => {
-      if (!isUnloading) {
+      if (!isUnloading && shouldReconnect) {
         setTimeout(connectWs, 1200);
       }
     };

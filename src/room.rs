@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -108,6 +108,18 @@ pub struct RosterTargetChip {
     pub kos: u32,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomSummary {
+    pub code: String,
+    pub phase: RoomPhase,
+    pub total_players: usize,
+    pub human_players: usize,
+    pub bot_players: usize,
+    pub tv_count: usize,
+    pub alive_count: usize,
+    pub age_secs: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
@@ -119,6 +131,9 @@ pub enum ServerMsg {
         tv_token: Option<String>,
         phase: RoomPhase,
         bot_difficulty: BotDifficulty,
+    },
+    RoomClosed {
+        message: String,
     },
     Error {
         message: String,
@@ -250,6 +265,7 @@ pub enum RoomCommand {
         is_tv: bool,
         msg: ClientMsg,
     },
+    Shutdown,
 }
 
 struct PlayerSlot {
@@ -397,42 +413,148 @@ impl PlayerSlot {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RoomMeta {
+    phase: RoomPhase,
+    total_players: usize,
+    human_players: usize,
+    bot_players: usize,
+    tv_count: usize,
+    alive_count: usize,
+    created_at: Instant,
+}
+
+impl RoomMeta {
+    fn new() -> Self {
+        Self {
+            phase: RoomPhase::Lobby,
+            total_players: 0,
+            human_players: 0,
+            bot_players: 0,
+            tv_count: 0,
+            alive_count: 0,
+            created_at: Instant::now(),
+        }
+    }
+
+    fn to_summary(&self, code: &str) -> RoomSummary {
+        RoomSummary {
+            code: code.to_string(),
+            phase: self.phase,
+            total_players: self.total_players,
+            human_players: self.human_players,
+            bot_players: self.bot_players,
+            tv_count: self.tv_count,
+            alive_count: self.alive_count,
+            age_secs: self.created_at.elapsed().as_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RoomLimits {
+    pub max_rooms: usize,
+    pub idle_empty_timeout: Duration,
+    pub max_lifetime: Duration,
+}
+
 #[derive(Clone)]
 pub struct RoomHandle {
     pub code: String,
+    pub tv_token: String,
     pub cmd_tx: mpsc::UnboundedSender<RoomCommand>,
+    meta: Arc<RwLock<RoomMeta>>,
 }
 
 pub struct RoomRegistry {
     rooms: DashMap<String, RoomHandle>,
+    limits: RoomLimits,
 }
 
 impl RoomRegistry {
-    pub fn new() -> Arc<Self> {
+    pub fn new(limits: RoomLimits) -> Arc<Self> {
         Arc::new(Self {
             rooms: DashMap::new(),
+            limits,
         })
     }
 
-    pub fn create_room(&self) -> RoomHandle {
+    pub fn max_rooms(&self) -> usize {
+        self.limits.max_rooms
+    }
+
+    pub fn create_room(self: &Arc<Self>) -> Result<RoomHandle, String> {
+        if self.rooms.len() >= self.limits.max_rooms {
+            return Err(format!(
+                "Maximum number of open lobbies ({}) reached. Close an existing lobby first.",
+                self.limits.max_rooms
+            ));
+        }
+
         loop {
             let code = generate_room_code();
             if self.rooms.contains_key(&code) {
                 continue;
             }
+            let tv_token = Uuid::new_v4().to_string();
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let meta = Arc::new(RwLock::new(RoomMeta::new()));
             let handle = RoomHandle {
                 code: code.clone(),
+                tv_token: tv_token.clone(),
                 cmd_tx,
+                meta: meta.clone(),
             };
             self.rooms.insert(code.clone(), handle.clone());
-            tokio::spawn(run_room_actor(code, cmd_rx));
-            return handle;
+            tokio::spawn(run_room_actor(
+                code,
+                tv_token,
+                cmd_rx,
+                meta,
+                Arc::downgrade(self),
+                self.limits,
+            ));
+            return Ok(handle);
         }
     }
 
     pub fn get_room(&self, code: &str) -> Option<RoomHandle> {
         self.rooms.get(&code.to_uppercase()).map(|r| r.value().clone())
+    }
+
+    pub fn list_rooms(&self) -> Vec<RoomSummary> {
+        let mut summaries: Vec<RoomSummary> = self
+            .rooms
+            .iter()
+            .map(|entry| {
+                let handle = entry.value();
+                let guard = handle.meta.read().unwrap_or_else(|e| e.into_inner());
+                guard.to_summary(&handle.code)
+            })
+            .collect();
+        summaries.sort_by(|a, b| a.age_secs.cmp(&b.age_secs).then_with(|| a.code.cmp(&b.code)));
+        summaries
+    }
+
+    pub fn close_room(&self, code: &str) -> bool {
+        if let Some((_, handle)) = self.rooms.remove(&code.to_uppercase()) {
+            let _ = handle.cmd_tx.send(RoomCommand::Shutdown);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_all_rooms(&self) -> usize {
+        let codes: Vec<String> = self.rooms.iter().map(|entry| entry.key().clone()).collect();
+        let mut cleared = 0usize;
+        for code in codes {
+            if let Some((_, handle)) = self.rooms.remove(&code) {
+                let _ = handle.cmd_tx.send(RoomCommand::Shutdown);
+                cleared += 1;
+            }
+        }
+        cleared
     }
 }
 
@@ -446,6 +568,7 @@ fn generate_room_code() -> String {
 
 struct RoomState {
     code: String,
+    tv_token: String,
     phase: RoomPhase,
     bot_difficulty: BotDifficulty,
     match_seed: u64,
@@ -470,6 +593,7 @@ impl RoomState {
     fn new(code: String) -> Self {
         Self {
             code,
+            tv_token: String::new(),
             phase: RoomPhase::Lobby,
             bot_difficulty: BotDifficulty::Normal,
             match_seed: 1,
@@ -485,6 +609,16 @@ impl RoomState {
             recent_beams: Vec::new(),
             recent_kos: Vec::new(),
         }
+    }
+
+    fn sync_meta(&self, meta: &RwLock<RoomMeta>) {
+        let mut guard = meta.write().unwrap_or_else(|e| e.into_inner());
+        guard.phase = self.phase;
+        guard.total_players = self.players.len();
+        guard.human_players = self.players.iter().filter(|p| !p.is_bot).count();
+        guard.bot_players = self.players.iter().filter(|p| p.is_bot).count();
+        guard.tv_count = self.tv_conns.len();
+        guard.alive_count = self.alive_count();
     }
 
     fn alive_count(&self) -> usize {
@@ -1183,13 +1317,18 @@ impl RoomState {
 
     fn handle_command(&mut self, cmd: RoomCommand) {
         match cmd {
+            RoomCommand::Shutdown => {}
             RoomCommand::AttachTv { conn_id, tx } => {
                 let _ = tx.send(ServerMsg::RoomJoined {
                     room_code: self.code.clone(),
                     role: "tv".to_string(),
                     player_id: None,
                     player_token: None,
-                    tv_token: None,
+                    tv_token: if self.tv_token.is_empty() {
+                        None
+                    } else {
+                        Some(self.tv_token.clone())
+                    },
                     phase: self.phase,
                     bot_difficulty: self.bot_difficulty,
                 });
@@ -1522,19 +1661,72 @@ impl RoomState {
     }
 }
 
-async fn run_room_actor(code: String, mut cmd_rx: mpsc::UnboundedReceiver<RoomCommand>) {
+async fn run_room_actor(
+    code: String,
+    tv_token: String,
+    mut cmd_rx: mpsc::UnboundedReceiver<RoomCommand>,
+    meta: Arc<RwLock<RoomMeta>>,
+    registry: Weak<RoomRegistry>,
+    limits: RoomLimits,
+) {
     let mut state = RoomState::new(code);
+    state.tv_token = tv_token;
+    state.sync_meta(&meta);
+    let created_at = Instant::now();
+    let mut empty_since: Option<Instant> = Some(Instant::now());
     let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
     let mut tick_counter: u32 = 0;
 
+    let close_all_clients = |state: &mut RoomState, message: &str| {
+        let msg = ServerMsg::RoomClosed {
+            message: message.to_string(),
+        };
+        for tx in state.tv_conns.values() {
+            let _ = tx.send(msg.clone());
+        }
+        for p in &state.players {
+            if !p.is_bot {
+                p.send(msg.clone());
+            }
+        }
+        state.tv_conns.clear();
+        state.players.clear();
+    };
+
     loop {
         tokio::select! {
-            Some(cmd) = cmd_rx.recv() => {
+            cmd_opt = cmd_rx.recv() => {
+                let Some(cmd) = cmd_opt else {
+                    break;
+                };
+                if matches!(cmd, RoomCommand::Shutdown) {
+                    close_all_clients(&mut state, "This lobby was closed.");
+                    state.sync_meta(&meta);
+                    break;
+                }
                 state.handle_command(cmd);
+                let has_connected_client = !state.tv_conns.is_empty()
+                    || state.players.iter().any(|p| !p.is_bot && p.connected);
+                if has_connected_client {
+                    empty_since = None;
+                } else if empty_since.is_none() {
+                    empty_since = Some(Instant::now());
+                }
+                state.sync_meta(&meta);
             }
             _ = tick_interval.tick() => {
                 tick_counter = tick_counter.wrapping_add(1);
+                let prev_phase = state.phase;
+                let prev_alive = state.alive_count();
+                let prev_players = state.players.len();
                 state.tick(50);
+
+                if state.phase != prev_phase
+                    || state.alive_count() != prev_alive
+                    || state.players.len() != prev_players
+                {
+                    state.sync_meta(&meta);
+                }
 
                 // Broadcast TV at 10 Hz (every 100ms) and Players at 5 Hz (every 200ms)
                 if state.phase == RoomPhase::Playing || state.phase == RoomPhase::Countdown {
@@ -1543,6 +1735,26 @@ async fn run_room_actor(code: String, mut cmd_rx: mpsc::UnboundedReceiver<RoomCo
                     }
                     if tick_counter % 4 == 0 {
                         state.broadcast_players();
+                    }
+                }
+
+                // Check idle/max-lifetime expiry once per second
+                if tick_counter % 20 == 0 {
+                    let idle_expired = empty_since
+                        .is_some_and(|since| since.elapsed() >= limits.idle_empty_timeout);
+                    let lifetime_expired = created_at.elapsed() >= limits.max_lifetime;
+                    if idle_expired || lifetime_expired {
+                        if let Some(reg) = registry.upgrade() {
+                            reg.rooms.remove(&state.code);
+                        }
+                        let reason = if idle_expired {
+                            "This lobby was closed due to inactivity."
+                        } else {
+                            "This lobby reached its maximum session duration and was closed."
+                        };
+                        close_all_clients(&mut state, reason);
+                        state.sync_meta(&meta);
+                        break;
                     }
                 }
             }
