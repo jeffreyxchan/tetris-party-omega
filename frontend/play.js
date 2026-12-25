@@ -18,7 +18,9 @@
   const hudLevel = document.getElementById('hudLevel');
   const hudRoom = document.getElementById('hudRoom');
   const playSoundBtn = document.getElementById('playSoundBtn');
+  const hapticsToggleBtn = document.getElementById('hapticsToggleBtn');
   const targetChips = document.getElementById('targetChips');
+  const boardShell = document.getElementById('boardShell');
   const boardCanvas = document.getElementById('playerBoardCanvas');
   const meterCanvas = document.getElementById('garbageMeterCanvas');
   const holdCanvas = document.getElementById('holdCanvas');
@@ -35,6 +37,7 @@
   let ws = null;
   let playerId = null;
   let currentPhase = 'lobby';
+  let currentRuleset = 'ppt2';
   let latestChunks = [];
   let calloutTimer = null;
   let reconnectTimer = null;
@@ -74,6 +77,97 @@
   }
   window.addEventListener('pointerdown', unlockAudioOnce, { passive: true });
   window.addEventListener('keydown', unlockAudioOnce, { passive: true });
+
+  const HAPTICS_KEY = 't99_haptics_enabled';
+  const hapticsSupported = typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function';
+  let hapticsEnabled = hapticsSupported;
+  if (hapticsSupported) {
+    try {
+      const savedPref = localStorage.getItem(HAPTICS_KEY);
+      if (savedPref === '0') hapticsEnabled = false;
+    } catch {}
+  }
+
+  function updateHapticsButton() {
+    if (!hapticsToggleBtn) return;
+    if (!hapticsSupported) {
+      hapticsToggleBtn.classList.add('hidden');
+      return;
+    }
+    hapticsToggleBtn.classList.remove('hidden');
+    hapticsToggleBtn.textContent = hapticsEnabled ? 'VIB:ON' : 'VIB:OFF';
+    hapticsToggleBtn.classList.toggle('active', hapticsEnabled);
+  }
+
+  function vibrate(pattern) {
+    if (!hapticsSupported || !hapticsEnabled) return;
+    try {
+      navigator.vibrate(pattern);
+    } catch {}
+  }
+
+  if (hapticsToggleBtn) {
+    updateHapticsButton();
+    hapticsToggleBtn.addEventListener('click', () => {
+      hapticsEnabled = !hapticsEnabled;
+      try { localStorage.setItem(HAPTICS_KEY, hapticsEnabled ? '1' : '0'); } catch {}
+      updateHapticsButton();
+      if (hapticsEnabled) vibrate(15);
+    });
+  }
+
+  function triggerBoardShake(level) {
+    if (!boardShell) return;
+    boardShell.classList.remove('shake-sm', 'shake-md', 'shake-lg');
+    // Force reflow so rapid consecutive clears re-trigger the animation cleanly
+    void boardShell.offsetWidth;
+    if (level === 'lg') boardShell.classList.add('shake-lg');
+    else if (level === 'md') boardShell.classList.add('shake-md');
+    else if (level === 'sm') boardShell.classList.add('shake-sm');
+  }
+
+  function playClearFeedback(payload) {
+    const kind = payload.clear_kind;
+    if (!kind || kind === 'none') return;
+
+    const combo = Number(payload.combo) || 0;
+    const isDifficult = kind === 'tetris' || kind.startsWith('t_spin');
+    const isB2b = Boolean(payload.was_b2b) && isDifficult;
+    const comboBoost = Math.min(28, combo >= 2 ? (combo - 1) * 6 : 0);
+    const b2bBoost = isB2b ? 14 : 0;
+
+    if (payload.perfect_clear) {
+      vibrate([55, 24, 55, 24, 110]);
+      triggerBoardShake('lg');
+      return;
+    }
+
+    if (kind === 't_spin_triple') {
+      vibrate([50, 22, 50, 22, 95 + b2bBoost]);
+      triggerBoardShake('lg');
+    } else if (kind === 'tetris' || kind === 't_spin_double') {
+      vibrate([44 + b2bBoost, 24, 72 + comboBoost]);
+      triggerBoardShake('lg');
+    } else if (kind === 'triple') {
+      vibrate([30, 22, 46 + comboBoost]);
+      triggerBoardShake('md');
+    } else if (kind === 'double' || kind === 't_spin_mini_double' || kind === 't_spin_single') {
+      if (combo >= 2 || kind === 't_spin_single') {
+        vibrate([24, 18, 28 + comboBoost]);
+      } else {
+        vibrate(26);
+      }
+      triggerBoardShake('sm');
+    } else {
+      // Single / Mini T-Spin Single
+      if (combo >= 2) {
+        vibrate([16, 16, 20 + comboBoost]);
+        triggerBoardShake('sm');
+      } else {
+        vibrate(14);
+      }
+    }
+  }
 
   const SESSION_TTL_MS = 6 * 60 * 60 * 1000;
 
@@ -139,11 +233,13 @@
           combo: payload.combo,
         });
       }
+      playClearFeedback(payload);
       sendMsg({ type: 'piece_locked', ...payload });
       sendSnapshot();
     },
     onTopOut: () => {
       audio.sfx.topOut();
+      vibrate([80, 40, 120]);
       sendMsg({ type: 'player_top_out' });
       sendSnapshot();
     },
@@ -269,6 +365,7 @@
       if (msg.type === 'room_joined') {
         playerId = msg.player_id;
         shouldReconnect = true;
+        if (msg.ruleset) currentRuleset = msg.ruleset;
         if (msg.player_token) saveSession(roomCode, msg.player_token, playerName);
         window.history.replaceState({}, '', window.T99Config.buildPlayUrl(roomCode, { name: playerName }));
         joinError.classList.add('hidden');
@@ -303,6 +400,7 @@
         updateModalForPhase('countdown', { seconds: msg.seconds });
       } else if (msg.type === 'game_started') {
         currentPhase = 'playing';
+        if (msg.ruleset) currentRuleset = msg.ruleset;
         latestChunks = [];
         lastPendingGarbageLines = 0;
         hadFlashingGarbage = false;
@@ -316,8 +414,9 @@
         handlePlayerState(msg);
       } else if (msg.type === 'apply_garbage') {
         audio.sfx.garbageGrunt(msg.lines);
-        game.insertGarbage(msg.lines, msg.hole_col);
-        if (navigator.vibrate) navigator.vibrate(45);
+        game.insertGarbage(msg.lines, msg.hole_col, msg.hole_cols);
+        vibrate(msg.lines >= 4 ? [40, 24, 65] : [35, 20, 35]);
+        triggerBoardShake(msg.lines >= 4 ? 'md' : 'sm');
         sendSnapshot();
       } else if (msg.type === 'attack_feedback') {
         const parts = [];
@@ -376,6 +475,7 @@
 
   function handlePlayerState(st) {
     currentPhase = st.phase;
+    if (st.ruleset) currentRuleset = st.ruleset;
     latestChunks = st.pending_chunks || [];
     game.setGravity(st.gravity_level, st.gravity_frames);
 
@@ -394,7 +494,12 @@
 
     hudAlive.textContent = `${st.alive_count}/${st.total_players}`;
     hudKos.textContent = `KO:${st.kos}`;
-    hudBadges.textContent = `+${st.badge_boost_pct}% ★${st.badges}`;
+    if (currentRuleset === 'tetris99') {
+      hudBadges.textContent = `+${st.badge_boost_pct}% ★${st.badges}`;
+      hudBadges.classList.remove('hidden');
+    } else {
+      hudBadges.classList.add('hidden');
+    }
     hudLevel.textContent = `LV${st.gravity_level}`;
 
     if (st.attacker_count > 0) {
@@ -437,6 +542,7 @@
 
         btn.addEventListener('click', () => {
           if (btn.classList.contains('dead')) return;
+          vibrate(10);
           for (const item of chipElements.values()) {
             item.btn.classList.remove('selected');
           }
@@ -475,8 +581,9 @@
     if (phase === 'lobby') {
       playModal.classList.remove('hidden');
       const count = data ? data.total_players : 1;
+      const modeName = currentRuleset === 'tetris99' ? 'Tetris 99' : 'Puyo Puyo Tetris 2';
       modalTitle.textContent = `Room ${roomCode} Lobby`;
-      modalBody.textContent = `${count}/20 players ready. Waiting for the TV host to start the battle...`;
+      modalBody.textContent = `${count}/20 players ready (${modeName} rules). Waiting for the TV host to start the battle...`;
     } else if (phase === 'countdown') {
       playModal.classList.remove('hidden');
       modalTitle.textContent = `Starting in ${data.seconds}...`;
@@ -513,7 +620,7 @@
     connectPlayer(roomCode, playerName);
   }
 
-  // Ergonomic DAS/ARR touch button binding
+  // Ergonomic DAS/ARR touch button binding with crisp mobile haptics
   function bindRepeatable(el, fn) {
     let dasTimer = null;
     let arrTimer = null;
@@ -526,9 +633,12 @@
       e.preventDefault();
       el.setPointerCapture(e.pointerId);
       el.classList.add('pressed');
+      vibrate(10);
       fn();
       dasTimer = setTimeout(() => {
-        arrTimer = setInterval(fn, 42);
+        arrTimer = setInterval(() => {
+          if (fn()) vibrate(5);
+        }, 42);
       }, 145);
     });
     el.addEventListener('pointerup', stop);
@@ -543,6 +653,7 @@
     e.preventDefault();
     softBtn.setPointerCapture(e.pointerId);
     softBtn.classList.add('pressed');
+    vibrate(8);
     game.softDropping = true;
     game.move(0, -1, { isSoftDrop: true });
   });
@@ -553,10 +664,26 @@
   softBtn.addEventListener('pointerup', endSoft);
   softBtn.addEventListener('pointercancel', endSoft);
 
-  document.getElementById('btnHardDrop').addEventListener('pointerdown', (e) => { e.preventDefault(); game.hardDrop(); });
-  document.getElementById('btnRotCW').addEventListener('pointerdown', (e) => { e.preventDefault(); game.rotate(true); });
-  document.getElementById('btnRotCCW').addEventListener('pointerdown', (e) => { e.preventDefault(); game.rotate(false); });
-  document.getElementById('btnHold').addEventListener('pointerdown', (e) => { e.preventDefault(); game.holdPiece(); });
+  document.getElementById('btnHardDrop').addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    vibrate(16);
+    game.hardDrop();
+  });
+  document.getElementById('btnRotCW').addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    vibrate(10);
+    game.rotate(true);
+  });
+  document.getElementById('btnRotCCW').addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    vibrate(10);
+    game.rotate(false);
+  });
+  document.getElementById('btnHold').addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    vibrate(12);
+    game.holdPiece();
+  });
 
   // Board canvas swipe & tap gestures for one-thumb mobile play
   let touchStart = null;
@@ -578,14 +705,16 @@
     const stepPx = Math.max(18, boardCanvas.width / 10);
     if (Math.abs(dx) >= stepPx) {
       const steps = Math.trunc(dx / stepPx);
+      let moved = false;
       for (let i = 0; i < Math.abs(steps); i++) {
-        game.move(steps > 0 ? 1 : -1, 0);
+        if (game.move(steps > 0 ? 1 : -1, 0)) moved = true;
       }
+      if (moved) vibrate(6);
       lastDragX += steps * stepPx;
       movedOnDrag = true;
     }
     if (dy >= stepPx) {
-      game.move(0, -1, { isSoftDrop: true });
+      if (game.move(0, -1, { isSoftDrop: true })) vibrate(5);
       lastDragY += stepPx;
       movedOnDrag = true;
     }
@@ -599,10 +728,13 @@
 
     if (currentPhase !== 'playing') return;
     if (!movedOnDrag && Math.hypot(totalDx, totalDy) < 12 && dt < 240) {
+      vibrate(10);
       game.rotate(true);
     } else if (totalDy > 48 && dt < 220 && Math.abs(totalDy) > Math.abs(totalDx)) {
+      vibrate(16);
       game.hardDrop();
     } else if (totalDy < -44 && dt < 260 && Math.abs(totalDy) > Math.abs(totalDx)) {
+      vibrate(12);
       game.holdPiece();
     }
   });

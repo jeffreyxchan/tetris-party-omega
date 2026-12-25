@@ -21,6 +21,7 @@
   const lobbyJoinUrl = document.getElementById('lobbyJoinUrl');
   const aliveStat = document.getElementById('aliveStat');
   const gravityStat = document.getElementById('gravityStat');
+  const rulesetStat = document.getElementById('rulesetStat');
   const lobbyOverlay = document.getElementById('lobbyOverlay');
   const countdownOverlay = document.getElementById('countdownOverlay');
   const countdownNumber = document.getElementById('countdownNumber');
@@ -34,6 +35,7 @@
   const tvAuthError = document.getElementById('tvAuthError');
   const lobbySlots = document.getElementById('lobbySlots');
   const lobbyCount = document.getElementById('lobbyCount');
+  const ruleSetSelect = document.getElementById('ruleSetSelect');
   const botDiffSelect = document.getElementById('botDiffSelect');
   const startMatchBtn = document.getElementById('startMatchBtn');
   const backLobbyBtn = document.getElementById('backLobbyBtn');
@@ -248,6 +250,7 @@
   document.getElementById('addFiveBotsBtn').addEventListener('click', () => sendMsg({ type: 'add_bots', count: 5 }));
   document.getElementById('fillBotsBtn').addEventListener('click', () => sendMsg({ type: 'fill_bots' }));
   document.getElementById('clearBotsBtn').addEventListener('click', () => sendMsg({ type: 'remove_bots' }));
+  ruleSetSelect.addEventListener('change', () => sendMsg({ type: 'set_rule_set', ruleset: ruleSetSelect.value }));
   botDiffSelect.addEventListener('change', () => sendMsg({ type: 'set_bot_difficulty', difficulty: botDiffSelect.value }));
   startMatchBtn.addEventListener('click', () => sendMsg({ type: 'start_game' }));
   document.getElementById('playAgainBtn').addEventListener('click', () => sendMsg({ type: 'start_game' }));
@@ -371,6 +374,13 @@
     latestState = state;
     aliveStat.textContent = `${state.alive_count} / ${state.total_players}`;
     gravityStat.textContent = `LV ${state.gravity_level}`;
+    const ruleset = state.ruleset || 'ppt2';
+    if (rulesetStat) {
+      rulesetStat.textContent = ruleset === 'ppt2' ? 'PPT2' : 'T99';
+    }
+    if (ruleSetSelect) {
+      ruleSetSelect.value = ruleset;
+    }
     botDiffSelect.value = state.bot_difficulty;
 
     const inLobby = state.phase === 'lobby';
@@ -412,7 +422,7 @@
     }
 
     if (inResults) {
-      renderResults(state.players);
+      renderResults(state.players, ruleset);
       if (!announcedWinner && lastPhase === 'playing') {
         announcedWinner = true;
         const winner = (state.players || []).find((p) => p.placement === 1) || (state.players || []).find((p) => p.alive);
@@ -534,10 +544,11 @@
       .join('');
   }
 
-  function renderResults(players) {
+  function renderResults(players, ruleset = 'ppt2') {
     const sorted = [...players].sort((a, b) => (a.placement || 99) - (b.placement || 99));
     const winner = sorted[0];
     winnerHeading.textContent = winner ? `Winner: ${winner.name}` : 'Match Complete';
+    const usesBadges = ruleset === 'tetris99';
     resultsBody.innerHTML = sorted
       .map(
         (p) => `
@@ -545,7 +556,7 @@
           <td class="mono">#${p.placement || '-'}</td>
           <td>${escapeHtml(p.name)} <span class="badge-tag ${p.is_bot ? '' : 'human'}">${p.is_bot ? 'BOT' : 'PHONE'}</span></td>
           <td class="mono">${p.kos}</td>
-          <td class="mono">${p.badges} (+${p.badge_boost_pct}%)</td>
+          <td class="mono">${usesBadges ? `${p.badges} (+${p.badge_boost_pct}%)` : '—'}</td>
           <td class="mono">${p.lines_cleared}</td>
           <td class="mono">${p.attacks_sent}</td>
         </tr>

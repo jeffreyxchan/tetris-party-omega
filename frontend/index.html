@@ -6,7 +6,7 @@
   <title>Tetris Party Omega — Multiplayer Battle Lobby</title>
   <meta name="description" content="Host a 20-player Tetris Party Omega battle lobby on your TV and play directly from phones." />
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="./styles.css?v=3" />
+  <link rel="stylesheet" href="./styles.css?v=5" />
 </head>
 <body>
   <main class="home-wrap">
@@ -34,7 +34,7 @@
     <section class="home-grid">
       <div class="card home-card">
         <h2>Host TV Spectator View</h2>
-        <p>Open on a laptop or TV browser to generate a 4-letter room code, QR code, computer bot slots, and live arena view.</p>
+        <p>Open on a laptop or TV browser to generate a 4-letter room code, QR code, ruleset &amp; bot controls, and live arena view.</p>
 
         <form id="hostUnlockForm" class="host-auth-row">
           <input id="hostPasswordInput" type="password" autocomplete="current-password" placeholder="Host Password" required />
@@ -80,25 +80,25 @@
 
     <section class="rules-summary">
       <div class="rule-item">
-        <strong>Exact Tetris 99 Combat</strong>
-        <span>Official line clear, T-Spin, Back-to-Back, Combo, and 20-line send cap math.</span>
+        <strong>Puyo Puyo Tetris 2 &amp; T99 Modes</strong>
+        <span>Switch rulesets in the TV lobby: clean PPT2 combat (default) or classic Tetris 99 with badges &amp; siege bonuses.</span>
       </div>
       <div class="rule-item">
-        <strong>Direct Rival Targeting</strong>
-        <span>Starts on a random rival—tap anyone at any time to focus your attacks.</span>
+        <strong>Combos, T-Spins &amp; Perfect Clears</strong>
+        <span>Singles don't send garbage on their own—chain consecutive clears, Tetrises, T-Spins, and 10-line Perfect Clears.</span>
       </div>
       <div class="rule-item">
-        <strong>Multi-Attacker &amp; Badges</strong>
-        <span>Up to +9 bonus lines under siege plus +25% to +100% KO badge multipliers.</span>
+        <strong>6 Computer Bot Tiers</strong>
+        <span>Scale CPU speed and accuracy from Beginner and Chill all the way up to Spicy and Super Spicy.</span>
       </div>
       <div class="rule-item">
-        <strong>3-Stage Garbage Meter</strong>
-        <span>12-line queue cap with Yellow, Red, Flashing fuses and combo garbage blocking.</span>
+        <strong>Mobile Controller &amp; Haptics</strong>
+        <span>Responsive touch controls, swipe gestures, direct rival targeting, and scaling Android haptic feedback.</span>
       </div>
     </section>
   </main>
 
-  <script src="./config.js?v=3"></script>
+  <script src="./config.js?v=5"></script>
   <script>
     const HOST_PW_KEY = 't99_host_password';
 
@@ -251,11 +251,14 @@
           const botLabel = room.bot_players === 1 ? '1 bot' : `${room.bot_players} bots`;
           const tvHref = escapeHtml(window.T99Config.buildTvUrl(room.code));
 
+          const rulesLabel = room.ruleset === 'tetris99' ? 'T99' : 'PPT2';
+
           return `
             <div class="lobby-row">
               <div class="lobby-row-info">
                 <span class="lobby-code-chip">${code}</span>
                 <span class="phase-pill ${phase}">${phaseLabel}</span>
+                <span class="badge-tag mono">${rulesLabel}</span>
                 <span class="lobby-meta mono">${room.total_players}/20 (${humanLabel}, ${botLabel}) · ${tvLabel} · ${formatAge(room.age_secs)}</span>
               </div>
               <div class="lobby-row-actions">

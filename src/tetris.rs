@@ -446,12 +446,19 @@ impl Board {
 
     /// Inserts `lines` rows of clean garbage at the bottom with a shared hole column.
     /// Returns true if pushing rows up forces the board / active piece to top out.
+    #[allow(dead_code)]
     pub fn insert_garbage(&mut self, lines: u8, hole_col: u8) -> bool {
-        let n = usize::from(lines);
+        let holes = vec![hole_col % COLS as u8; usize::from(lines)];
+        self.insert_garbage_rows(&holes)
+    }
+
+    /// Inserts `hole_cols.len()` rows of garbage at the bottom with per-row hole columns.
+    /// Returns true if pushing rows up forces the board / active piece to top out.
+    pub fn insert_garbage_rows(&mut self, hole_cols: &[u8]) -> bool {
+        let n = hole_cols.len();
         if n == 0 || !self.alive {
             return false;
         }
-        let hole = usize::from(hole_col % COLS as u8);
 
         // Check if any existing blocks would overflow TOTAL_ROWS
         for r in (TOTAL_ROWS - n)..TOTAL_ROWS {
@@ -464,9 +471,9 @@ impl Board {
         for r in (n..TOTAL_ROWS).rev() {
             self.cells[r] = self.cells[r - n];
         }
-        for r in 0..n {
+        for (r, &hc) in hole_cols.iter().enumerate() {
             let mut row = [8u8; COLS];
-            row[hole] = 0;
+            row[usize::from(hc % COLS as u8)] = 0;
             self.cells[r] = row;
         }
 

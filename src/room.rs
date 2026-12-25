@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use crate::bot::{BotBrain, BotDifficulty};
 use crate::rules::{
-    badge_boost_percent, badge_tier, calculate_attack, gravity_frames_per_row, gravity_level,
-    ClearKind, GarbageChunk, GarbageQueue, TargetMode,
+    badge_boost_percent, badge_tier, calculate_attack_with_rules, gravity_frames_per_row,
+    gravity_level, ClearKind, GarbageChunk, GarbageQueue, RuleSet, TargetMode,
 };
 use crate::tetris::Board;
 
@@ -112,6 +112,7 @@ pub struct RosterTargetChip {
 pub struct RoomSummary {
     pub code: String,
     pub phase: RoomPhase,
+    pub ruleset: RuleSet,
     pub total_players: usize,
     pub human_players: usize,
     pub bot_players: usize,
@@ -131,6 +132,7 @@ pub enum ServerMsg {
         tv_token: Option<String>,
         phase: RoomPhase,
         bot_difficulty: BotDifficulty,
+        ruleset: RuleSet,
     },
     RoomClosed {
         message: String,
@@ -150,6 +152,7 @@ pub enum ServerMsg {
         gravity_level: u8,
         gravity_frames: u32,
         bot_difficulty: BotDifficulty,
+        ruleset: RuleSet,
         players: Vec<TvPlayerView>,
         recent_beams: Vec<AttackBeam>,
         recent_kos: Vec<KoEvent>,
@@ -160,12 +163,14 @@ pub enum ServerMsg {
         gravity_level: u8,
         gravity_frames: u32,
         total_players: usize,
+        ruleset: RuleSet,
     },
     CountdownTick {
         seconds: u8,
     },
     PlayerState {
         phase: RoomPhase,
+        ruleset: RuleSet,
         alive_count: usize,
         total_players: usize,
         gravity_level: u8,
@@ -186,6 +191,7 @@ pub enum ServerMsg {
     ApplyGarbage {
         lines: u8,
         hole_col: u8,
+        hole_cols: Vec<u8>,
         attacker_id: String,
     },
     AttackFeedback {
@@ -215,6 +221,9 @@ pub enum ClientMsg {
     },
     SetBotDifficulty {
         difficulty: BotDifficulty,
+    },
+    SetRuleSet {
+        ruleset: RuleSet,
     },
     StartGame,
     ReturnToLobby,
@@ -416,6 +425,7 @@ impl PlayerSlot {
 #[derive(Debug, Clone)]
 struct RoomMeta {
     phase: RoomPhase,
+    ruleset: RuleSet,
     total_players: usize,
     human_players: usize,
     bot_players: usize,
@@ -428,6 +438,7 @@ impl RoomMeta {
     fn new() -> Self {
         Self {
             phase: RoomPhase::Lobby,
+            ruleset: RuleSet::default(),
             total_players: 0,
             human_players: 0,
             bot_players: 0,
@@ -441,6 +452,7 @@ impl RoomMeta {
         RoomSummary {
             code: code.to_string(),
             phase: self.phase,
+            ruleset: self.ruleset,
             total_players: self.total_players,
             human_players: self.human_players,
             bot_players: self.bot_players,
@@ -571,6 +583,7 @@ struct RoomState {
     tv_token: String,
     phase: RoomPhase,
     bot_difficulty: BotDifficulty,
+    ruleset: RuleSet,
     match_seed: u64,
     players: Vec<PlayerSlot>,
     tv_conns: HashMap<String, mpsc::UnboundedSender<ServerMsg>>,
@@ -596,6 +609,7 @@ impl RoomState {
             tv_token: String::new(),
             phase: RoomPhase::Lobby,
             bot_difficulty: BotDifficulty::Normal,
+            ruleset: RuleSet::default(),
             match_seed: 1,
             players: Vec::new(),
             tv_conns: HashMap::new(),
@@ -614,6 +628,7 @@ impl RoomState {
     fn sync_meta(&self, meta: &RwLock<RoomMeta>) {
         let mut guard = meta.write().unwrap_or_else(|e| e.into_inner());
         guard.phase = self.phase;
+        guard.ruleset = self.ruleset;
         guard.total_players = self.players.len();
         guard.human_players = self.players.iter().filter(|p| !p.is_bot).count();
         guard.bot_players = self.players.iter().filter(|p| p.is_bot).count();
@@ -625,12 +640,48 @@ impl RoomState {
         self.players.iter().filter(|p| p.alive).count()
     }
 
-    fn next_hole(&mut self) -> u8 {
-        // Tetris 99 garbage stays relatively clean, shifting column occasionally between attacks
-        if self.hole_rng.gen_bool(0.35) {
-            self.current_hole_col = self.hole_rng.gen_range(0..10);
+    fn pick_different_col(&mut self, avoid: u8) -> u8 {
+        let mut col = self.hole_rng.gen_range(0..9u8);
+        if col >= avoid {
+            col += 1;
         }
-        self.current_hole_col
+        col
+    }
+
+    fn generate_garbage_holes(&mut self, lines: u8) -> Vec<u8> {
+        let n = usize::from(lines);
+        if n == 0 {
+            return Vec::new();
+        }
+        match self.ruleset {
+            RuleSet::Tetris99 => {
+                // Tetris 99 garbage stays clean per attack, shifting column occasionally between attacks
+                if self.hole_rng.gen_bool(0.35) {
+                    self.current_hole_col = self.hole_rng.gen_range(0..10);
+                }
+                vec![self.current_hole_col; n]
+            }
+            RuleSet::Ppt2 => {
+                // PPT2 Tetris-vs-Tetris garbage:
+                // - ~10% chance the first line matches the previously-sent hole column (90% switch)
+                // - ~70% chance each consecutive line in the same attack keeps the same hole column
+                let mut col = if self.hole_rng.gen_bool(0.90) {
+                    self.pick_different_col(self.current_hole_col)
+                } else {
+                    self.current_hole_col
+                };
+                let mut holes = Vec::with_capacity(n);
+                holes.push(col);
+                for _ in 1..n {
+                    if self.hole_rng.gen_bool(0.30) {
+                        col = self.pick_different_col(col);
+                    }
+                    holes.push(col);
+                }
+                self.current_hole_col = col;
+                holes
+            }
+        }
     }
 
     fn broadcast_tv(&mut self) {
@@ -640,6 +691,7 @@ impl RoomState {
         let alive_count = self.alive_count();
         let total_players = self.players.len();
         let gravity_frames = gravity_frames_per_row(self.gravity_level);
+        let uses_badges = self.ruleset.uses_badges();
 
         let players: Vec<TvPlayerView> = self
             .players
@@ -654,9 +706,9 @@ impl RoomState {
                     alive: p.alive,
                     placement: p.placement,
                     kos: p.kos,
-                    badges: badge_tier(p.badge_bits),
-                    badge_bits: p.badge_bits,
-                    badge_boost_pct: badge_boost_percent(p.badge_bits),
+                    badges: if uses_badges { badge_tier(p.badge_bits) } else { 0 },
+                    badge_bits: if uses_badges { p.badge_bits } else { 0 },
+                    badge_boost_pct: if uses_badges { badge_boost_percent(p.badge_bits) } else { 0 },
                     stack_height: p.stack_height,
                     pending_garbage: p.garbage_queue.total_lines(),
                     pending_chunks: p.garbage_queue.chunks.iter().cloned().collect(),
@@ -683,6 +735,7 @@ impl RoomState {
             gravity_level: self.gravity_level,
             gravity_frames,
             bot_difficulty: self.bot_difficulty,
+            ruleset: self.ruleset,
             players,
             recent_beams: std::mem::take(&mut self.recent_beams),
             recent_kos: self.recent_kos.clone(),
@@ -695,6 +748,7 @@ impl RoomState {
         let alive_count = self.alive_count();
         let total_players = self.players.len();
         let gravity_frames = gravity_frames_per_row(self.gravity_level);
+        let uses_badges = self.ruleset.uses_badges();
 
         for p in &self.players {
             if p.is_bot || !p.connected {
@@ -711,8 +765,8 @@ impl RoomState {
                     is_bot: other.is_bot,
                     alive: other.alive,
                     stack_height: other.stack_height,
-                    badges: badge_tier(other.badge_bits),
-                    badge_bits: other.badge_bits,
+                    badges: if uses_badges { badge_tier(other.badge_bits) } else { 0 },
+                    badge_bits: if uses_badges { other.badge_bits } else { 0 },
                     targeting_me: other.alive && other.resolved_targets.contains(&p.id),
                     kos: other.kos,
                 })
@@ -720,6 +774,7 @@ impl RoomState {
 
             p.send(ServerMsg::PlayerState {
                 phase: self.phase,
+                ruleset: self.ruleset,
                 alive_count,
                 total_players,
                 gravity_level: self.gravity_level,
@@ -727,9 +782,9 @@ impl RoomState {
                 you_alive: p.alive,
                 placement: p.placement,
                 kos: p.kos,
-                badges: badge_tier(p.badge_bits),
-                badge_bits: p.badge_bits,
-                badge_boost_pct: badge_boost_percent(p.badge_bits),
+                badges: if uses_badges { badge_tier(p.badge_bits) } else { 0 },
+                badge_bits: if uses_badges { p.badge_bits } else { 0 },
+                badge_boost_pct: if uses_badges { badge_boost_percent(p.badge_bits) } else { 0 },
                 target_mode: p.target_mode,
                 manual_target_id: p.manual_target_id.clone(),
                 resolved_targets: p.resolved_targets.clone(),
@@ -977,6 +1032,7 @@ impl RoomState {
                     gravity_level: 1,
                     gravity_frames: frames,
                     total_players: total,
+                    ruleset: self.ruleset,
                 });
             }
         }
@@ -1002,7 +1058,8 @@ impl RoomState {
 
         let attacker_count = self.attacker_count_for(&attacker_id);
         let badge_bits = self.players[attacker_idx].badge_bits;
-        let breakdown = calculate_attack(
+        let breakdown = calculate_attack_with_rules(
+            self.ruleset,
             clear_kind,
             was_b2b,
             combo,
@@ -1019,9 +1076,11 @@ impl RoomState {
         let mut sent_total = 0u8;
 
         if net_send > 0 && !targets.is_empty() {
-            let hole_col = self.next_hole();
+            let hole_cols = self.generate_garbage_holes(net_send);
             let mut label = clear_kind.label().to_string();
-            if was_b2b && clear_kind.is_difficult() {
+            if perfect_clear {
+                label = "PERFECT CLEAR".to_string();
+            } else if was_b2b && clear_kind.is_difficult() {
                 label = format!("B2B {label}");
             }
             if combo >= 1 {
@@ -1029,11 +1088,14 @@ impl RoomState {
             }
 
             let now = Instant::now();
+            let ruleset = self.ruleset;
             for tid in &targets {
                 if let Some(victim) = self.players.iter_mut().find(|p| p.id == *tid && p.alive) {
-                    let accepted = victim
-                        .garbage_queue
-                        .enqueue(attacker_id.clone(), net_send, hole_col);
+                    let accepted = victim.garbage_queue.enqueue_with_rules(
+                        attacker_id.clone(),
+                        hole_cols.clone(),
+                        ruleset,
+                    );
                     victim.recent_attackers.insert(attacker_id.clone(), now);
                     victim.last_attacker = Some(attacker_id.clone());
                     if accepted > 0 {
@@ -1051,13 +1113,18 @@ impl RoomState {
         }
 
         if !self.players[attacker_idx].is_bot {
+            let clear_label = if perfect_clear {
+                "PERFECT CLEAR".to_string()
+            } else {
+                clear_kind.label().to_string()
+            };
             self.players[attacker_idx].send(ServerMsg::AttackFeedback {
-                clear_label: clear_kind.label().to_string(),
+                clear_label,
                 total_attack: breakdown.total_attack,
                 canceled,
                 sent: if sent_total > 0 { net_send } else { 0 },
                 combo,
-                b2b: was_b2b && clear_kind.is_difficult(),
+                b2b: was_b2b && clear_kind.is_difficult() && !perfect_clear,
             });
         }
     }
@@ -1081,12 +1148,18 @@ impl RoomState {
             .or_else(|| self.players[victim_idx].last_attacker.clone());
 
         let mut killer_name = None;
-        let transferred = 1 + victim_bits;
+        let transferred = if self.ruleset.uses_badges() {
+            1 + victim_bits
+        } else {
+            0
+        };
 
         if let Some(ref kid) = killer_id {
             if let Some(killer) = self.players.iter_mut().find(|p| p.id == *kid && p.alive) {
                 killer.kos += 1;
-                killer.badge_bits += transferred;
+                if self.ruleset.uses_badges() {
+                    killer.badge_bits += transferred;
+                }
                 killer_name = Some(killer.name.clone());
             }
         }
@@ -1144,6 +1217,7 @@ impl RoomState {
     }
 
     fn build_standings(&self) -> Vec<PlayerLobbyInfo> {
+        let uses_badges = self.ruleset.uses_badges();
         let mut standings: Vec<PlayerLobbyInfo> = self
             .players
             .iter()
@@ -1154,9 +1228,9 @@ impl RoomState {
                 connected: p.connected,
                 alive: p.alive,
                 kos: p.kos,
-                badges: badge_tier(p.badge_bits),
-                badge_bits: p.badge_bits,
-                badge_boost_pct: badge_boost_percent(p.badge_bits),
+                badges: if uses_badges { badge_tier(p.badge_bits) } else { 0 },
+                badge_bits: if uses_badges { p.badge_bits } else { 0 },
+                badge_boost_pct: if uses_badges { badge_boost_percent(p.badge_bits) } else { 0 },
                 placement: p.placement,
                 lines_cleared: p.lines_cleared,
                 attacks_sent: p.attacks_sent,
@@ -1199,6 +1273,7 @@ impl RoomState {
             }
             RoomPhase::Playing => {
                 let alive = self.alive_count();
+                let ruleset = self.ruleset;
                 if let Some(started_at) = self.match_started_at {
                     self.gravity_level = gravity_level(started_at.elapsed().as_secs());
                 }
@@ -1206,7 +1281,7 @@ impl RoomState {
                 // Tick garbage queues
                 for p in &mut self.players {
                     if p.alive {
-                        p.garbage_queue.tick(dt_ms, alive.max(1));
+                        p.garbage_queue.tick_with_rules(dt_ms, alive.max(1), ruleset);
                     }
                 }
 
@@ -1271,6 +1346,7 @@ impl RoomState {
                 }
                 self.recompute_targets();
 
+                let blocks_garbage = self.ruleset.blocks_garbage_during_combo();
                 for (idx, outcome, lines_total) in bot_outcomes {
                     if outcome.lines_cleared > 0 {
                         self.handle_clear_and_attack(
@@ -1281,24 +1357,36 @@ impl RoomState {
                             outcome.combo_at_clear,
                             lines_total,
                         );
-                    } else if let Some(chunk) = self.players[idx].garbage_queue.pop_ready_attack() {
-                        self.players[idx].last_attacker = Some(chunk.attacker_id.clone());
-                        let insert_res = if let Some((ref mut board, _)) = self.players[idx].bot_state {
-                            let topped = board.insert_garbage(chunk.lines, chunk.hole_col);
-                            Some((
-                                topped,
-                                board.stack_height(),
-                                board.visible_snapshot_with_active(),
-                            ))
-                        } else {
-                            None
-                        };
-                        if let Some((topped, stack_h, snap)) = insert_res {
-                            let slot = &mut self.players[idx];
-                            slot.stack_height = stack_h;
-                            slot.snapshot = snap;
-                            if topped {
-                                bot_garbage_dead.push(idx);
+                    }
+
+                    // In Tetris 99, clearing lines blocks ready garbage until a non-clearing lock.
+                    // In PPT2, ready garbage that was not canceled still rises on piece lock.
+                    let should_insert_garbage = outcome.lines_cleared == 0 || !blocks_garbage;
+                    if should_insert_garbage && !outcome.topped_out {
+                        if let Some(chunk) = self.players[idx].garbage_queue.pop_ready_attack() {
+                            self.players[idx].last_attacker = Some(chunk.attacker_id.clone());
+                            let holes = if chunk.hole_cols.len() == usize::from(chunk.lines) {
+                                chunk.hole_cols
+                            } else {
+                                vec![chunk.hole_col; usize::from(chunk.lines)]
+                            };
+                            let insert_res = if let Some((ref mut board, _)) = self.players[idx].bot_state {
+                                let topped = board.insert_garbage_rows(&holes);
+                                Some((
+                                    topped,
+                                    board.stack_height(),
+                                    board.visible_snapshot_with_active(),
+                                ))
+                            } else {
+                                None
+                            };
+                            if let Some((topped, stack_h, snap)) = insert_res {
+                                let slot = &mut self.players[idx];
+                                slot.stack_height = stack_h;
+                                slot.snapshot = snap;
+                                if topped {
+                                    bot_garbage_dead.push(idx);
+                                }
                             }
                         }
                     }
@@ -1331,6 +1419,7 @@ impl RoomState {
                     },
                     phase: self.phase,
                     bot_difficulty: self.bot_difficulty,
+                    ruleset: self.ruleset,
                 });
                 self.tv_conns.insert(conn_id, tx);
                 self.broadcast_tv();
@@ -1378,6 +1467,7 @@ impl RoomState {
                                 tv_token: None,
                                 phase: self.phase,
                                 bot_difficulty: self.bot_difficulty,
+                                ruleset: self.ruleset,
                             });
                             match self.phase {
                                 RoomPhase::Countdown => {
@@ -1392,6 +1482,7 @@ impl RoomState {
                                         gravity_level: self.gravity_level,
                                         gravity_frames: gravity_frames_per_row(self.gravity_level),
                                         total_players,
+                                        ruleset: self.ruleset,
                                     });
                                 }
                                 RoomPhase::Results => {
@@ -1436,6 +1527,7 @@ impl RoomState {
                             tv_token: None,
                             phase: self.phase,
                             bot_difficulty: self.bot_difficulty,
+                            ruleset: self.ruleset,
                         });
                         self.broadcast_tv();
                         self.broadcast_players();
@@ -1468,6 +1560,7 @@ impl RoomState {
                     tv_token: None,
                     phase: self.phase,
                     bot_difficulty: self.bot_difficulty,
+                    ruleset: self.ruleset,
                 });
                 self.players.push(player);
                 self.broadcast_tv();
@@ -1551,6 +1644,14 @@ impl RoomState {
                     }
                     self.broadcast_tv();
                 }
+                ClientMsg::SetRuleSet { ruleset } => {
+                    if !is_tv || self.phase != RoomPhase::Lobby {
+                        return;
+                    }
+                    self.ruleset = ruleset;
+                    self.broadcast_tv();
+                    self.broadcast_players();
+                }
                 ClientMsg::StartGame => {
                     if !is_tv {
                         return;
@@ -1628,15 +1729,27 @@ impl RoomState {
                                     combo,
                                     lines_cleared_total,
                                 );
-                            } else if let Some(chunk) =
-                                self.players[idx].garbage_queue.pop_ready_attack()
-                            {
-                                self.players[idx].last_attacker = Some(chunk.attacker_id.clone());
-                                self.players[idx].send(ServerMsg::ApplyGarbage {
-                                    lines: chunk.lines,
-                                    hole_col: chunk.hole_col,
-                                    attacker_id: chunk.attacker_id,
-                                });
+                            }
+
+                            let should_insert_garbage = clear_kind == ClearKind::None
+                                || !self.ruleset.blocks_garbage_during_combo();
+                            if should_insert_garbage {
+                                if let Some(chunk) =
+                                    self.players[idx].garbage_queue.pop_ready_attack()
+                                {
+                                    let hole_cols = if chunk.hole_cols.len() == usize::from(chunk.lines) {
+                                        chunk.hole_cols
+                                    } else {
+                                        vec![chunk.hole_col; usize::from(chunk.lines)]
+                                    };
+                                    self.players[idx].last_attacker = Some(chunk.attacker_id.clone());
+                                    self.players[idx].send(ServerMsg::ApplyGarbage {
+                                        lines: chunk.lines,
+                                        hole_col: chunk.hole_col,
+                                        hole_cols,
+                                        attacker_id: chunk.attacker_id,
+                                    });
+                                }
                             }
                             self.recompute_targets();
                             self.broadcast_players();
@@ -1966,5 +2079,93 @@ mod tests {
         room.players[0].disconnected_at = Some(Instant::now() - Duration::from_secs(9));
         room.tick(50);
         assert!(room.players.is_empty());
+    }
+
+    #[test]
+    fn test_ruleset_switching_and_ppt2_no_garbage_blocking() {
+        let mut room = RoomState::new("TEST".to_string());
+        assert_eq!(room.ruleset, RuleSet::Ppt2);
+
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        room.handle_command(RoomCommand::JoinPlayer {
+            conn_id: "c1".into(),
+            name: "Alice".into(),
+            token: None,
+            tx: tx1,
+        });
+        room.handle_command(RoomCommand::JoinPlayer {
+            conn_id: "c2".into(),
+            name: "Bob".into(),
+            token: None,
+            tx: tx2,
+        });
+        let p1_id = room.players[0].id.clone();
+
+        // Player cannot change ruleset
+        room.handle_command(RoomCommand::ClientAction {
+            player_id: Some(p1_id.clone()),
+            is_tv: false,
+            msg: ClientMsg::SetRuleSet {
+                ruleset: RuleSet::Tetris99,
+            },
+        });
+        assert_eq!(room.ruleset, RuleSet::Ppt2);
+
+        // TV can switch between Tetris99 and Ppt2 in lobby
+        room.handle_command(RoomCommand::ClientAction {
+            player_id: None,
+            is_tv: true,
+            msg: ClientMsg::SetRuleSet {
+                ruleset: RuleSet::Tetris99,
+            },
+        });
+        assert_eq!(room.ruleset, RuleSet::Tetris99);
+
+        room.handle_command(RoomCommand::ClientAction {
+            player_id: None,
+            is_tv: true,
+            msg: ClientMsg::SetRuleSet {
+                ruleset: RuleSet::Ppt2,
+            },
+        });
+        assert_eq!(room.ruleset, RuleSet::Ppt2);
+
+        // In PPT2, ready garbage that isn't canceled still inserts even on a Single clear
+        room.begin_playing();
+        while rx1.try_recv().is_ok() {}
+        room.players[0].garbage_queue.enqueue_with_rules(
+            "p2".into(),
+            vec![2, 2, 5],
+            RuleSet::Ppt2,
+        );
+        room.players[0]
+            .garbage_queue
+            .tick_with_rules(1200, 2, RuleSet::Ppt2);
+
+        room.handle_command(RoomCommand::ClientAction {
+            player_id: Some(p1_id),
+            is_tv: false,
+            msg: ClientMsg::PieceLocked {
+                clear_kind: ClearKind::Single,
+                perfect_clear: false,
+                was_b2b: false,
+                combo: 0,
+                lines_cleared_total: 1,
+            },
+        });
+
+        let mut got_apply = false;
+        while let Ok(msg) = rx1.try_recv() {
+            if let ServerMsg::ApplyGarbage {
+                lines, hole_cols, ..
+            } = msg
+            {
+                assert_eq!(lines, 3);
+                assert_eq!(hole_cols, vec![2, 2, 5]);
+                got_apply = true;
+            }
+        }
+        assert!(got_apply, "PPT2 should insert uncanceled ready garbage even on a Single clear");
     }
 }

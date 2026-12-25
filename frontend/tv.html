@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Tetris Party Omega — TV Spectator Arena</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="./styles.css?v=4" />
+  <link rel="stylesheet" href="./styles.css?v=5" />
 </head>
 <body class="tv-page">
   <header class="tv-topbar">
@@ -21,6 +21,7 @@
     </div>
 
     <div class="tv-stats">
+      <div class="stat-chip mono"><span id="rulesetStat">PPT2</span></div>
       <div class="stat-chip mono"><span id="aliveStat">0 / 0</span> ALIVE</div>
       <div class="stat-chip mono">GRAVITY <span id="gravityStat">LV 1</span></div>
     </div>
@@ -55,11 +56,20 @@
                 <h2 style="margin: 0 0 2px; font-size: 1.25rem;">Party Lobby (<span id="lobbyCount">0</span>/20)</h2>
                 <span style="font-size: 0.84rem; color: var(--text-muted);">Add computer bots or wait for friends to join on their phones.</span>
               </div>
-              <select id="botDiffSelect" aria-label="Computer difficulty">
-                <option value="chill">Bots: Chill</option>
-                <option value="normal" selected>Bots: Normal</option>
-                <option value="spicy">Bots: Spicy</option>
-              </select>
+              <div class="lobby-selects">
+                <select id="ruleSetSelect" aria-label="Battle ruleset">
+                  <option value="ppt2" selected>Rules: Puyo Puyo Tetris 2</option>
+                  <option value="tetris99">Rules: Tetris 99</option>
+                </select>
+                <select id="botDiffSelect" aria-label="Computer difficulty">
+                  <option value="beginner">Bots: Beginner</option>
+                  <option value="chill">Bots: Chill</option>
+                  <option value="normal" selected>Bots: Normal</option>
+                  <option value="hard">Bots: Hard</option>
+                  <option value="spicy">Bots: Spicy</option>
+                  <option value="super_spicy">Bots: Super Spicy</option>
+                </select>
+              </div>
             </div>
 
             <div id="lobbySlots" class="lobby-slots"></div>
@@ -147,9 +157,9 @@
     </aside>
   </main>
 
-  <script src="./config.js?v=3"></script>
-  <script src="./qr.js?v=3"></script>
+  <script src="./config.js?v=5"></script>
+  <script src="./qr.js?v=5"></script>
   <script src="./audio.js?v=1"></script>
-  <script src="./tv.js?v=4"></script>
+  <script src="./tv.js?v=5"></script>
 </body>
 </html>

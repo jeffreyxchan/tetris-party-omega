@@ -7,9 +7,12 @@ use crate::tetris::{spawn_piece, ActivePiece, Board, LockOutcome, COLS, TOTAL_RO
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BotDifficulty {
+    Beginner,
     Chill,
     Normal,
+    Hard,
     Spicy,
+    SuperSpicy,
 }
 
 impl Default for BotDifficulty {
@@ -22,18 +25,54 @@ impl BotDifficulty {
     /// Interval between piece drops in milliseconds.
     pub fn move_interval_ms(self) -> u32 {
         match self {
-            BotDifficulty::Chill => 1100,
-            BotDifficulty::Normal => 650,
-            BotDifficulty::Spicy => 360,
+            BotDifficulty::Beginner => 1600,
+            BotDifficulty::Chill => 1250,
+            BotDifficulty::Normal => 950,
+            BotDifficulty::Hard => 650,
+            BotDifficulty::Spicy => 380,
+            BotDifficulty::SuperSpicy => 240,
         }
     }
 
-    pub fn mistake_rate(self) -> f32 {
+    /// Probability of evaluating the Hold piece on a given turn.
+    pub fn hold_use_chance(self) -> f32 {
         match self {
-            BotDifficulty::Chill => 0.16,
-            BotDifficulty::Normal => 0.05,
-            BotDifficulty::Spicy => 0.0,
+            BotDifficulty::Beginner => 0.0,
+            BotDifficulty::Chill => 0.0,
+            BotDifficulty::Normal => 0.45,
+            BotDifficulty::Hard => 0.90,
+            BotDifficulty::Spicy => 1.0,
+            BotDifficulty::SuperSpicy => 1.0,
         }
+    }
+
+    /// Maximum random score noise subtracted from each candidate placement.
+    /// Since creating a hole costs -4.8 in `score_board`, values >= 3.5 allow occasional real slips.
+    pub fn score_noise(self) -> f32 {
+        match self {
+            BotDifficulty::Beginner => 9.5,
+            BotDifficulty::Chill => 6.2,
+            BotDifficulty::Normal => 3.8,
+            BotDifficulty::Hard => 0.8,
+            BotDifficulty::Spicy => 0.0,
+            BotDifficulty::SuperSpicy => 0.0,
+        }
+    }
+
+    /// Chance to pick a suboptimal runner-up placement (simulating human misdrops).
+    pub fn blunder_chance(self) -> f32 {
+        match self {
+            BotDifficulty::Beginner => 0.28,
+            BotDifficulty::Chill => 0.15,
+            BotDifficulty::Normal => 0.07,
+            BotDifficulty::Hard => 0.0,
+            BotDifficulty::Spicy => 0.0,
+            BotDifficulty::SuperSpicy => 0.0,
+        }
+    }
+
+    pub fn values_combos(self) -> bool {
+        matches!(self, BotDifficulty::Spicy | BotDifficulty::SuperSpicy)
     }
 }
 
@@ -53,62 +92,92 @@ impl BotBrain {
         }
     }
 
-    /// Evaluates best placement (optionally swapping Hold piece) and executes it cleanly on `board`.
+    /// Evaluates placements (optionally swapping Hold piece) and executes the chosen move on `board`.
     pub fn play_best_move(&mut self, board: &mut Board, pending_garbage: u8) -> LockOutcome {
-        let mut best_score = f32::NEG_INFINITY;
-        let mut best_use_hold = false;
-        let mut best_piece = board.active;
-
+        let mut rng = rand::thread_rng();
         let danger_mode = board.stack_height() >= 12 || pending_garbage >= 5;
+        let combo_active = board.combo.is_some();
+        let values_combos = self.difficulty.values_combos();
+        let mut all_candidates: Vec<(ActivePiece, bool, f32)> = Vec::with_capacity(80);
 
         // Evaluate active piece placements
-        self.evaluate_piece_options(
+        self.collect_piece_options(
             board,
             board.active.kind,
             false,
             danger_mode,
-            &mut best_score,
-            &mut best_use_hold,
-            &mut best_piece,
+            combo_active,
+            values_combos,
+            &mut rng,
+            &mut all_candidates,
         );
 
-        // Evaluate hold piece option
-        if !board.hold_used {
+        // Evaluate hold piece option according to difficulty
+        let hold_chance = self.difficulty.hold_use_chance();
+        let consider_hold = !board.hold_used
+            && (hold_chance >= 1.0 || (hold_chance > 0.0 && rng.gen::<f32>() < hold_chance));
+        if consider_hold {
             let hold_kind = board
                 .hold
                 .unwrap_or_else(|| board.bag.peek_n(1).into_iter().next().unwrap());
-            self.evaluate_piece_options(
+            self.collect_piece_options(
                 board,
                 hold_kind,
                 true,
                 danger_mode,
-                &mut best_score,
-                &mut best_use_hold,
-                &mut best_piece,
+                combo_active,
+                values_combos,
+                &mut rng,
+                &mut all_candidates,
             );
         }
 
-        if best_use_hold {
-            board.hold_piece();
+        if let Some((best_piece, best_use_hold)) = self.choose_candidate(&mut all_candidates, &mut rng) {
+            if best_use_hold {
+                board.hold_piece();
+            }
+            board.active = best_piece;
+            board.last_rotate = false;
         }
-        board.active = best_piece;
-        board.last_rotate = false;
         board.hard_drop_and_lock()
     }
 
+    fn choose_candidate(
+        &self,
+        candidates: &mut [(ActivePiece, bool, f32)],
+        rng: &mut impl Rng,
+    ) -> Option<(ActivePiece, bool)> {
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+        let blunder = self.difficulty.blunder_chance();
+        let pick_idx = if blunder > 0.0 && candidates.len() > 1 && rng.gen::<f32>() < blunder {
+            let max_alt = candidates.len().min(5);
+            rng.gen_range(1..max_alt)
+        } else {
+            0
+        };
+
+        let (piece, use_hold, _) = candidates[pick_idx];
+        Some((piece, use_hold))
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn evaluate_piece_options(
+    fn collect_piece_options(
         &self,
         board: &Board,
         kind: crate::tetris::PieceKind,
         is_hold: bool,
         danger_mode: bool,
-        best_score: &mut f32,
-        best_use_hold: &mut bool,
-        best_piece: &mut ActivePiece,
+        combo_active: bool,
+        values_combos: bool,
+        rng: &mut impl Rng,
+        out: &mut Vec<(ActivePiece, bool, f32)>,
     ) {
         let spawn = spawn_piece(kind);
-        let mut candidates: Vec<(ActivePiece, f32)> = Vec::with_capacity(40);
+        let noise = self.difficulty.score_noise();
 
         for rot in 0..4u8 {
             for x in -3..=(COLS as i32 + 1) {
@@ -134,26 +203,16 @@ impl BotBrain {
                 if outcome.topped_out {
                     continue;
                 }
-                let score = score_board(&sim, outcome.lines_cleared, danger_mode);
-                candidates.push((landed, score));
-            }
-        }
-
-        if candidates.is_empty() {
-            return;
-        }
-
-        // Occasional imperfection for Chill / Normal bots so human party players can outplay them
-        let noise = self.difficulty.mistake_rate();
-        for (landed, mut score) in candidates {
-            if noise > 0.0 {
-                let mut rng = rand::thread_rng();
-                score -= rng.gen_range(0.0..(noise * 12.0));
-            }
-            if score > *best_score {
-                *best_score = score;
-                *best_use_hold = is_hold;
-                *best_piece = landed;
+                let mut score = score_board(
+                    &sim,
+                    outcome.lines_cleared,
+                    danger_mode,
+                    combo_active && values_combos,
+                );
+                if noise > 0.0 {
+                    score -= rng.gen_range(0.0..noise);
+                }
+                out.push((landed, is_hold, score));
             }
         }
     }
@@ -176,7 +235,7 @@ impl BotBrain {
     }
 }
 
-fn score_board(board: &Board, lines_cleared: u8, danger_mode: bool) -> f32 {
+fn score_board(board: &Board, lines_cleared: u8, danger_mode: bool, combo_bonus_active: bool) -> f32 {
     let mut col_heights = [0usize; COLS];
     let mut holes = 0usize;
 
@@ -205,7 +264,7 @@ fn score_board(board: &Board, lines_cleared: u8, danger_mode: bool) -> f32 {
         .map(|w| w[0].abs_diff(w[1]))
         .sum();
 
-    let clear_reward = match lines_cleared {
+    let mut clear_reward = match lines_cleared {
         0 => 0.0,
         1 => {
             if danger_mode {
@@ -226,6 +285,10 @@ fn score_board(board: &Board, lines_cleared: u8, danger_mode: bool) -> f32 {
         _ => 12.5,
     };
 
+    if combo_bonus_active && lines_cleared > 0 {
+        clear_reward += 2.4;
+    }
+
     let height_weight = if danger_mode { 0.82 } else { 0.48 };
     let hole_weight = if danger_mode { 3.5 } else { 4.8 };
 
@@ -234,4 +297,25 @@ fn score_board(board: &Board, lines_cleared: u8, danger_mode: bool) -> f32 {
         - (max_height.saturating_sub(14) as f32) * 2.5
         - (holes as f32) * hole_weight
         - (bumpiness as f32) * 0.25
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bot_difficulty_progression_is_strictly_faster() {
+        let tiers = [
+            BotDifficulty::Beginner,
+            BotDifficulty::Chill,
+            BotDifficulty::Normal,
+            BotDifficulty::Hard,
+            BotDifficulty::Spicy,
+            BotDifficulty::SuperSpicy,
+        ];
+        for pair in tiers.windows(2) {
+            assert!(pair[0].move_interval_ms() > pair[1].move_interval_ms());
+            assert!(pair[0].score_noise() >= pair[1].score_noise());
+        }
+    }
 }

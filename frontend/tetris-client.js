@@ -355,9 +355,10 @@
       this.active = nextPiece;
     }
 
-    insertGarbage(lines, holeCol) {
-      if (!this.alive || lines <= 0) return;
-      for (let r = TOTAL_ROWS - lines; r < TOTAL_ROWS; r++) {
+    insertGarbage(lines, holeCol, holeCols) {
+      const count = Array.isArray(holeCols) && holeCols.length > 0 ? holeCols.length : lines;
+      if (!this.alive || count <= 0) return;
+      for (let r = TOTAL_ROWS - count; r < TOTAL_ROWS; r++) {
         for (let c = 0; c < COLS; c++) {
           if (this.cells[r][c] !== 0) {
             this.alive = false;
@@ -366,12 +367,13 @@
           }
         }
       }
-      for (let r = TOTAL_ROWS - 1; r >= lines; r--) {
-        this.cells[r] = this.cells[r - lines];
+      for (let r = TOTAL_ROWS - 1; r >= count; r--) {
+        this.cells[r] = this.cells[r - count];
       }
-      for (let r = 0; r < lines; r++) {
+      for (let r = 0; r < count; r++) {
         const row = new Uint8Array(COLS).fill(8);
-        row[holeCol % COLS] = 0;
+        const hc = Array.isArray(holeCols) && holeCols.length > r ? holeCols[r] : holeCol;
+        row[((hc % COLS) + COLS) % COLS] = 0;
         this.cells[r] = row;
       }
       while (!this.fits(this.active)) {
