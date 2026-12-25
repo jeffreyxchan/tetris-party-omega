@@ -808,6 +808,22 @@ input[type="text"]:focus, input[type="password"]:focus, select:focus {
   color: var(--gold);
 }
 
+.mini-pill-btn {
+  color: var(--text);
+  cursor: pointer;
+  line-height: 1.1;
+  transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+}
+
+.mini-pill-btn:active {
+  transform: scale(0.95);
+}
+
+.mini-pill-btn.muted {
+  opacity: 0.55;
+  color: var(--text-muted);
+}
+
 .target-chips-strip {
   display: flex;
   gap: 5px;

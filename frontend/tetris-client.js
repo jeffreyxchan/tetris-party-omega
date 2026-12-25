@@ -159,7 +159,7 @@
       }
     }
 
-    move(dx, dy) {
+    move(dx, dy, meta = {}) {
       if (!this.alive) return false;
       const cand = { ...this.active, x: this.active.x + dx, y: this.active.y + dy };
       if (this.fits(cand)) {
@@ -167,6 +167,10 @@
         this.lastRotate = false;
         this.lastKickIdx = 0;
         if (dy === 0) this.resetLockIfMoved();
+        if (!meta.silent) {
+          if (dx !== 0 && this.callbacks.onMove) this.callbacks.onMove(dx);
+          else if (dy < 0 && meta.isSoftDrop && this.callbacks.onSoftDrop) this.callbacks.onSoftDrop();
+        }
         return true;
       }
       return false;
@@ -185,6 +189,7 @@
           this.lastRotate = true;
           this.lastKickIdx = i;
           this.resetLockIfMoved();
+          if (this.callbacks.onRotate) this.callbacks.onRotate(cw);
           return true;
         }
       }
@@ -208,13 +213,15 @@
         return false;
       }
       this.active = spawned;
+      if (this.callbacks.onHold) this.callbacks.onHold();
       return true;
     }
 
     hardDrop() {
       if (!this.alive) return;
-      while (this.move(0, -1)) {}
-      this.lockActive();
+      while (this.move(0, -1, { silent: true })) {}
+      if (this.callbacks.onHardDrop) this.callbacks.onHardDrop();
+      this.lockActive({ fromHardDrop: true });
     }
 
     ghostY() {
@@ -245,7 +252,7 @@
       return [true, isMini];
     }
 
-    lockActive() {
+    lockActive(opts = {}) {
       if (!this.alive) return;
       const color = PIECE_IDS[this.active.kind];
       const [isTspin, isMini] = this.detectTSpin();
@@ -312,6 +319,10 @@
             if (this.cells[r][c] !== 0) { perfectClear = false; break outer; }
           }
         }
+      }
+
+      if (!opts.fromHardDrop && cleared === 0 && this.callbacks.onLock) {
+        this.callbacks.onLock();
       }
 
       this.callbacks.onPieceLocked({
@@ -383,7 +394,7 @@
 
       while (this.gravityFrameAccum >= effectiveFrames) {
         this.gravityFrameAccum -= effectiveFrames;
-        if (this.move(0, -1)) {
+        if (this.move(0, -1, { isSoftDrop: this.softDropping })) {
           this.lockDelayMs = 0;
         } else {
           break;

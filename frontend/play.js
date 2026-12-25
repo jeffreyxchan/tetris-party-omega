@@ -17,6 +17,7 @@
   const hudAttacked = document.getElementById('hudAttacked');
   const hudLevel = document.getElementById('hudLevel');
   const hudRoom = document.getElementById('hudRoom');
+  const playSoundBtn = document.getElementById('playSoundBtn');
   const targetChips = document.getElementById('targetChips');
   const boardCanvas = document.getElementById('playerBoardCanvas');
   const meterCanvas = document.getElementById('garbageMeterCanvas');
@@ -40,6 +41,39 @@
   let shouldReconnect = false;
   let isUnloading = false;
   let wakeLock = null;
+  let lastPendingGarbageLines = 0;
+  let hadFlashingGarbage = false;
+
+  const audio = window.T99Audio.createAudioEngine({
+    defaultEnabled: true,
+    storageKey: 't99_play_audio',
+  });
+
+  function syncSoundButton() {
+    if (!playSoundBtn) return;
+    const on = audio.isEnabled();
+    playSoundBtn.textContent = on ? '🔊' : '🔇';
+    playSoundBtn.classList.toggle('muted', !on);
+    playSoundBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    playSoundBtn.title = on ? 'Mute sound & callouts' : 'Unmute sound & callouts';
+  }
+  syncSoundButton();
+
+  if (playSoundBtn) {
+    playSoundBtn.addEventListener('click', () => {
+      const nowOn = audio.toggleEnabled();
+      syncSoundButton();
+      if (nowOn) audio.sfx.uiConfirm();
+    });
+  }
+
+  function unlockAudioOnce() {
+    if (audio.isEnabled()) {
+      audio.unlock();
+    }
+  }
+  window.addEventListener('pointerdown', unlockAudioOnce, { passive: true });
+  window.addEventListener('keydown', unlockAudioOnce, { passive: true });
 
   const SESSION_TTL_MS = 6 * 60 * 60 * 1000;
 
@@ -90,11 +124,26 @@
   }
 
   const game = new window.TetrisClientGame(1, {
+    onMove: () => audio.sfx.move(),
+    onSoftDrop: () => audio.sfx.softDrop(),
+    onRotate: (cw) => audio.sfx.rotate(cw),
+    onHold: () => audio.sfx.hold(),
+    onHardDrop: () => audio.sfx.hardDrop(),
+    onLock: () => audio.sfx.lock(),
     onPieceLocked: (payload) => {
+      if (payload.clear_kind && payload.clear_kind !== 'none') {
+        audio.sfx.lineClear(payload.clear_kind, payload.combo, payload.was_b2b, payload.perfect_clear);
+        audio.speakClear(payload.clear_kind, {
+          b2b: payload.was_b2b,
+          perfectClear: payload.perfect_clear,
+          combo: payload.combo,
+        });
+      }
       sendMsg({ type: 'piece_locked', ...payload });
       sendSnapshot();
     },
     onTopOut: () => {
+      audio.sfx.topOut();
       sendMsg({ type: 'player_top_out' });
       sendSnapshot();
     },
@@ -250,18 +299,23 @@
         showJoinScreen(msg.message);
       } else if (msg.type === 'countdown_tick') {
         currentPhase = 'countdown';
+        audio.sfx.countdownTick(msg.seconds);
         updateModalForPhase('countdown', { seconds: msg.seconds });
       } else if (msg.type === 'game_started') {
         currentPhase = 'playing';
         latestChunks = [];
+        lastPendingGarbageLines = 0;
+        hadFlashingGarbage = false;
         game.reset(msg.seed);
         game.setGravity(msg.gravity_level, msg.gravity_frames);
         playModal.classList.add('hidden');
         sizeBoardToStage();
+        audio.sfx.matchStart();
         sendSnapshot();
       } else if (msg.type === 'player_state') {
         handlePlayerState(msg);
       } else if (msg.type === 'apply_garbage') {
+        audio.sfx.garbageGrunt(msg.lines);
         game.insertGarbage(msg.lines, msg.hole_col);
         if (navigator.vibrate) navigator.vibrate(45);
         sendSnapshot();
@@ -275,6 +329,11 @@
         showCallout(parts.join(' • '));
       } else if (msg.type === 'match_results') {
         currentPhase = 'results';
+        const myRow = msg.standings ? msg.standings.find((s) => s.id === playerId) : null;
+        if (myRow && myRow.placement === 1) {
+          audio.sfx.victory();
+          audio.speakImmediate('Victory Royale!', { rate: 1.08, pitch: 1.15 });
+        }
         updateModalForPhase('results', { standings: msg.standings });
       }
     };
@@ -319,6 +378,19 @@
     currentPhase = st.phase;
     latestChunks = st.pending_chunks || [];
     game.setGravity(st.gravity_level, st.gravity_frames);
+
+    if (st.phase === 'playing' && st.you_alive) {
+      const totalPending = latestChunks.reduce((sum, ch) => sum + (ch.lines || 0), 0);
+      const isFlashing = latestChunks.some((ch) => ch.stage === 'flashing' || ch.stage === 'ready');
+      if (totalPending - lastPendingGarbageLines >= 4 || (isFlashing && !hadFlashingGarbage && totalPending >= 3)) {
+        audio.sfx.garbageWarning(totalPending);
+      }
+      lastPendingGarbageLines = totalPending;
+      hadFlashingGarbage = isFlashing;
+    } else {
+      lastPendingGarbageLines = 0;
+      hadFlashingGarbage = false;
+    }
 
     hudAlive.textContent = `${st.alive_count}/${st.total_players}`;
     hudKos.textContent = `KO:${st.kos}`;
@@ -428,6 +500,7 @@
 
   joinForm.addEventListener('submit', (e) => {
     e.preventDefault();
+    unlockAudioOnce();
     joinError.classList.add('hidden');
     const c = joinCodeInput.value.trim().toUpperCase();
     const n = joinNameInput.value.trim() || 'Player';
@@ -471,7 +544,7 @@
     softBtn.setPointerCapture(e.pointerId);
     softBtn.classList.add('pressed');
     game.softDropping = true;
-    game.move(0, -1);
+    game.move(0, -1, { isSoftDrop: true });
   });
   const endSoft = () => {
     softBtn.classList.remove('pressed');
@@ -512,7 +585,7 @@
       movedOnDrag = true;
     }
     if (dy >= stepPx) {
-      game.move(0, -1);
+      game.move(0, -1, { isSoftDrop: true });
       lastDragY += stepPx;
       movedOnDrag = true;
     }
@@ -539,7 +612,7 @@
     if (currentPhase !== 'playing' || !game.alive) return;
     if (e.code === 'ArrowLeft') { e.preventDefault(); game.move(-1, 0); }
     else if (e.code === 'ArrowRight') { e.preventDefault(); game.move(1, 0); }
-    else if (e.code === 'ArrowDown') { e.preventDefault(); game.softDropping = true; game.move(0, -1); }
+    else if (e.code === 'ArrowDown') { e.preventDefault(); game.softDropping = true; game.move(0, -1, { isSoftDrop: true }); }
     else if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) game.hardDrop(); }
     else if (e.code === 'ArrowUp' || e.code === 'KeyX') { e.preventDefault(); if (!e.repeat) game.rotate(true); }
     else if (e.code === 'KeyZ') { e.preventDefault(); if (!e.repeat) game.rotate(false); }

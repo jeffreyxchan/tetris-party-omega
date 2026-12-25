@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>Tetris Party Omega — Phone Controller</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="./styles.css?v=3" />
+  <link rel="stylesheet" href="./styles.css?v=4" />
 </head>
 <body class="play-page">
   <!-- Join View -->
@@ -35,6 +35,7 @@
         <div class="play-stat-pills">
           <span class="mini-pill mono" id="hudLevel">LV 1</span>
           <span class="mini-pill mono" id="hudRoom">----</span>
+          <button type="button" id="playSoundBtn" class="mini-pill mini-pill-btn mono" aria-label="Toggle Sound" title="Toggle Sound &amp; Callouts">🔊</button>
         </div>
       </div>
 
@@ -92,7 +93,8 @@
   </div>
 
   <script src="./config.js?v=3"></script>
-  <script src="./tetris-client.js?v=3"></script>
-  <script src="./play.js?v=4"></script>
+  <script src="./audio.js?v=1"></script>
+  <script src="./tetris-client.js?v=4"></script>
+  <script src="./play.js?v=5"></script>
 </body>
 </html>

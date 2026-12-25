@@ -44,38 +44,187 @@
   const arenaCanvas = document.getElementById('tvArenaCanvas');
   const ctx = arenaCanvas.getContext('2d');
 
+  const soundToggleBtn = document.getElementById('soundToggleBtn');
+  const voiceToggleBtn = document.getElementById('voiceToggleBtn');
+
   let ws = null;
   let shouldReconnect = true;
   let latestState = null;
   let boardRects = new Map();
   let activeAnimations = [];
-  let audioCtx = null;
-  let audioEnabled = false;
   let lastCountdown = null;
-  let lastKoCount = 0;
+  let lastPhase = null;
+  let seededInitialState = false;
+  let announcedWinner = false;
+  let lastGlobalDangerAt = 0;
+  let phraseCounter = 0;
 
-  function playTone(freq, duration = 0.09, type = 'triangle', gainVal = 0.06) {
-    if (!audioEnabled || !audioCtx) return;
-    const now = audioCtx.currentTime;
-    const osc = audioCtx.createOscillator();
-    const gain = audioCtx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, now);
-    gain.gain.setValueAtTime(gainVal, now);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
-    osc.connect(gain);
-    gain.connect(audioCtx.destination);
-    osc.start(now);
-    osc.stop(now + duration);
+  const announcedKoIds = new Set();
+  const prevAliveIds = new Set();
+  const dangerState = new Map();
+  const announcedMilestones = new Set();
+
+  const audio = window.T99Audio.createAudioEngine({
+    defaultEnabled: false,
+    voiceDefaultEnabled: true,
+    voiceStorageKey: 't99_tv_voice',
+  });
+  const announcer = audio.createAnnouncer();
+
+  function syncAudioButtons() {
+    const on = audio.isEnabled();
+    const voiceOn = audio.isVoiceEnabled();
+    if (soundToggleBtn) {
+      soundToggleBtn.textContent = on ? 'Audio: ON' : 'Audio: OFF';
+      soundToggleBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    if (voiceToggleBtn) {
+      voiceToggleBtn.textContent = voiceOn ? 'Voice: ON' : 'Voice: OFF';
+      voiceToggleBtn.setAttribute('aria-pressed', voiceOn ? 'true' : 'false');
+      voiceToggleBtn.style.opacity = on ? '1' : '0.55';
+    }
+  }
+  syncAudioButtons();
+
+  soundToggleBtn.addEventListener('click', () => {
+    const nowOn = audio.toggleEnabled();
+    syncAudioButtons();
+    if (nowOn) {
+      audio.sfx.uiConfirm();
+      if (audio.isVoiceEnabled()) {
+        announcer.enqueue('Audio ready!', { priority: 2, rate: 1.14, pitch: 1.06 });
+      }
+    } else {
+      announcer.reset();
+    }
+  });
+
+  if (voiceToggleBtn) {
+    voiceToggleBtn.addEventListener('click', () => {
+      const voiceOn = audio.toggleVoice();
+      if (voiceOn && !audio.isEnabled()) {
+        audio.setEnabled(true);
+      }
+      syncAudioButtons();
+      if (voiceOn && audio.isEnabled()) {
+        audio.sfx.uiConfirm();
+        announcer.enqueue('Announcer on!', { priority: 2, rate: 1.14, pitch: 1.06 });
+      } else {
+        announcer.reset();
+      }
+    });
   }
 
-  document.getElementById('soundToggleBtn').addEventListener('click', (e) => {
-    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === 'suspended') audioCtx.resume();
-    audioEnabled = !audioEnabled;
-    e.target.textContent = audioEnabled ? 'Audio: ON' : 'Audio: OFF';
-    if (audioEnabled) playTone(523.25, 0.12);
-  });
+  function resetMatchAudioTracking(players = []) {
+    announcedKoIds.clear();
+    prevAliveIds.clear();
+    dangerState.clear();
+    announcedMilestones.clear();
+    announcedWinner = false;
+    lastGlobalDangerAt = 0;
+    announcer.reset();
+    for (const p of players) {
+      if (p.alive) prevAliveIds.add(p.id);
+    }
+  }
+
+  function pickTemplate(list) {
+    const item = list[phraseCounter % list.length];
+    phraseCounter++;
+    return item;
+  }
+
+  function buildKoAnnouncement(newKos, state) {
+    let text = '';
+    if (newKos.length === 1) {
+      const k = newKos[0];
+      if (k.killer_name) {
+        text = pickTemplate([
+          `${k.killer_name} knocked out ${k.victim_name}!`,
+          `${k.victim_name} eliminated by ${k.killer_name}!`,
+          `${k.killer_name} takes out ${k.victim_name}!`,
+        ]);
+      } else {
+        text = pickTemplate([
+          `${k.victim_name} topped out!`,
+          `${k.victim_name} is out!`,
+        ]);
+      }
+    } else if (newKos.length === 2) {
+      text = `Double knockout! ${newKos[0].victim_name} and ${newKos[1].victim_name} are out!`;
+    } else {
+      text = `Multi knockout! ${newKos.length} players eliminated!`;
+    }
+
+    if (state.total_players >= 3 && state.alive_count === 2 && !announcedMilestones.has(2)) {
+      announcedMilestones.add(2);
+      text += ' Down to the final two!';
+    } else if (state.total_players >= 5 && state.alive_count === 3 && !announcedMilestones.has(3)) {
+      announcedMilestones.add(3);
+      text += ' Three left!';
+    } else if (state.total_players >= 8 && state.alive_count === 5 && !announcedMilestones.has(5)) {
+      announcedMilestones.add(5);
+      text += ' Five players left!';
+    }
+    return text;
+  }
+
+  function checkDangerAnnouncements(state) {
+    if (state.phase !== 'playing' || state.alive_count <= 1) return;
+    const now = performance.now();
+    const candidates = [];
+
+    for (const p of state.players) {
+      if (!p.alive) {
+        dangerState.delete(p.id);
+        continue;
+      }
+      const stack = p.stack_height || 0;
+      const pending = p.pending_garbage || 0;
+      const effective = stack + pending;
+      const isCritical = stack >= 16 || effective >= 18;
+      const isRecovered = stack <= 12 && effective <= 14;
+
+      let entry = dangerState.get(p.id);
+      if (!entry) {
+        entry = { inDanger: false, lastWarnedAt: 0 };
+        dangerState.set(p.id, entry);
+      }
+
+      if (isRecovered) {
+        entry.inDanger = false;
+      } else if (isCritical) {
+        const sinceWarn = now - entry.lastWarnedAt;
+        const canRewarn = (!entry.inDanger && sinceWarn >= 12000) || sinceWarn >= 22000;
+        if (canRewarn) {
+          candidates.push({ player: p, entry, effective });
+        }
+      }
+    }
+
+    if (!candidates.length || now - lastGlobalDangerAt < 5500) return;
+
+    // Prefer human players first, then highest combined danger
+    candidates.sort((a, b) => {
+      if (a.player.is_bot !== b.player.is_bot) return a.player.is_bot ? 1 : -1;
+      return b.effective - a.effective;
+    });
+
+    const chosen = candidates[0];
+    chosen.entry.inDanger = true;
+    chosen.entry.lastWarnedAt = now;
+    lastGlobalDangerAt = now;
+
+    audio.sfx.dangerAlert();
+    const name = chosen.player.name;
+    const line = pickTemplate([
+      `Watch out, ${name} is close to topping out!`,
+      `${name} is in big trouble!`,
+      `${name} is right near the top!`,
+      `Danger for ${name}!`,
+    ]);
+    announcer.enqueue(line, { priority: 1, rate: 1.15, pitch: 1.1 });
+  }
 
   document.getElementById('copyLinkBtn').addEventListener('click', async (e) => {
     if (!roomCode) return;
@@ -228,6 +377,20 @@
     const inCountdown = state.phase === 'countdown';
     const inResults = state.phase === 'results';
 
+    if (!seededInitialState) {
+      seededInitialState = true;
+      if (state.phase === 'playing' || state.phase === 'results') {
+        for (const k of state.recent_kos || []) announcedKoIds.add(k.victim_id);
+        for (const p of state.players || []) {
+          if (p.alive) prevAliveIds.add(p.id);
+          else announcedKoIds.add(p.id);
+        }
+        if (state.phase === 'results') announcedWinner = true;
+      }
+    } else if (state.phase !== lastPhase && (inLobby || inCountdown)) {
+      resetMatchAudioTracking(state.players || []);
+    }
+
     lobbyOverlay.classList.toggle('hidden', !inLobby);
     countdownOverlay.classList.toggle('hidden', !inCountdown);
     resultsOverlay.classList.toggle('hidden', !inResults);
@@ -240,34 +403,85 @@
       countdownNumber.textContent = state.countdown_secs || 'GO';
       if (lastCountdown !== state.countdown_secs) {
         lastCountdown = state.countdown_secs;
-        playTone(440, 0.12);
+        audio.sfx.countdownTick(state.countdown_secs);
       }
     } else if (lastCountdown !== null && state.phase === 'playing') {
       lastCountdown = null;
-      playTone(880, 0.22);
+      audio.sfx.matchStart();
+      announcer.enqueue('Battle start!', { priority: 2, rate: 1.15, pitch: 1.08 });
     }
 
     if (inResults) {
       renderResults(state.players);
+      if (!announcedWinner && lastPhase === 'playing') {
+        announcedWinner = true;
+        const winner = (state.players || []).find((p) => p.placement === 1) || (state.players || []).find((p) => p.alive);
+        audio.sfx.victory();
+        if (winner) {
+          announcer.enqueue(`${winner.name} wins the match!`, { priority: 3, rate: 1.06, pitch: 1.12 });
+        }
+      }
     }
 
     if (state.recent_beams && state.recent_beams.length) {
       const now = performance.now();
+      let maxLines = 0;
       for (const b of state.recent_beams) {
         activeAnimations.push({ ...b, createdAt: now, duration: 550 });
+        if (b.lines > maxLines) maxLines = b.lines;
       }
-      if (state.recent_beams.some((b) => b.lines >= 4)) {
-        playTone(660, 0.08, 'square', 0.03);
+      if (maxLines >= 4) {
+        audio.sfx.attackBeam(maxLines);
       }
     }
 
+    const playerById = new Map((state.players || []).map((p) => [p.id, p]));
+    const newKos = [];
     if (state.recent_kos) {
-      if (state.recent_kos.length > lastKoCount && state.phase === 'playing') {
-        playTone(220, 0.18, 'sawtooth', 0.05);
+      const chronoKos = [...state.recent_kos].reverse();
+      for (const k of chronoKos) {
+        if (!announcedKoIds.has(k.victim_id)) {
+          announcedKoIds.add(k.victim_id);
+          newKos.push(k);
+        }
       }
-      lastKoCount = state.recent_kos.length;
       renderKoFeed(state.recent_kos);
     }
+
+    for (const p of state.players || []) {
+      if (!p.alive && prevAliveIds.has(p.id) && !announcedKoIds.has(p.id)) {
+        announcedKoIds.add(p.id);
+        newKos.push({
+          victim_id: p.id,
+          victim_name: p.name,
+          killer_id: null,
+          killer_name: null,
+          placement: p.placement,
+        });
+      }
+    }
+
+    prevAliveIds.clear();
+    for (const p of state.players || []) {
+      if (p.alive) prevAliveIds.add(p.id);
+    }
+
+    if (state.phase === 'playing') {
+      if (newKos.length > 0) {
+        newKos.sort((a, b) => {
+          const aHuman = playerById.get(a.victim_id) && !playerById.get(a.victim_id).is_bot;
+          const bHuman = playerById.get(b.victim_id) && !playerById.get(b.victim_id).is_bot;
+          if (aHuman !== bHuman) return aHuman ? -1 : 1;
+          return 0;
+        });
+        audio.sfx.koBoom();
+        announcer.enqueue(buildKoAnnouncement(newKos, state), { priority: 2, rate: 1.14, pitch: 1.05 });
+      } else {
+        checkDangerAnnouncements(state);
+      }
+    }
+
+    lastPhase = state.phase;
   }
 
   function renderLobby(state) {
